@@ -16,40 +16,100 @@ const promptStorage = localforage.createInstance({ name: 'SillyTavern_Prompts' }
 export let itemizedPrompts = [];
 
 /**
+ * Whether the in-memory itemized prompts differ from what is stored for `itemizedPromptsChatId`.
+ * Saves are skipped when clean so that saveChatConditional does not rewrite the entire prompt
+ * array on every chat save.
+ * @type {boolean}
+ */
+let itemizedPromptsDirty = false;
+
+/**
+ * Incremented on every mutation of the in-memory array. Used to detect changes that
+ * happen while an asynchronous save is in flight, so the dirty flag isn't cleared early.
+ * @type {number}
+ */
+let itemizedPromptsGeneration = 0;
+
+/**
+ * The chat ID whose stored itemized prompts match the in-memory array.
+ * Null when unknown (e.g. after clearing). Writes to a different chat ID (such as
+ * bookmark/branch copies) are never skipped.
+ * @type {string|null}
+ */
+let itemizedPromptsChatId = null;
+let itemizedPromptLoad = null;
+let itemizedPromptWrites = Promise.resolve();
+
+/**
+ * Marks the in-memory itemized prompts as changed so the next saveItemizedPrompts() persists them.
+ */
+export function markItemizedPromptsDirty() {
+    itemizedPromptLoad = null;
+    itemizedPromptsDirty = true;
+    itemizedPromptsGeneration++;
+}
+
+/**
  * Gets the itemized prompts for a chat.
  * @param {string} chatId Chat ID to load
  */
 export async function loadItemizedPrompts(chatId) {
+    const load = { chatId };
+    itemizedPromptLoad = load;
+    itemizedPrompts = [];
+    itemizedPromptsDirty = false;
+    itemizedPromptsChatId = null;
+    itemizedPromptsGeneration++;
     try {
-        if (!chatId) {
-            itemizedPrompts = [];
-            return;
-        }
-
-        itemizedPrompts = await promptStorage.getItem(chatId);
-
-        if (!itemizedPrompts) {
-            itemizedPrompts = [];
-        }
-
-        await eventSource.emit(event_types.ITEMIZED_PROMPTS_LOADED, { chatId: chatId });
+        if (!chatId) return;
+        await itemizedPromptWrites;
+        const data = await promptStorage.getItem(chatId);
+        if (itemizedPromptLoad !== load) return;
+        itemizedPrompts = Array.isArray(data) ? data : [];
+        itemizedPromptsChatId = chatId;
+        itemizedPromptLoad = null;
+        await eventSource.emit(event_types.ITEMIZED_PROMPTS_LOADED, { chatId });
     } catch {
         console.log('Error loading itemized prompts for chat', chatId);
-        itemizedPrompts = [];
+    } finally {
+        if (itemizedPromptLoad === load) itemizedPromptLoad = null;
     }
 }
 
 /**
  * Saves the itemized prompts for a chat.
- * @param {string} chatId Chat ID to save itemized prompts for
+ * @param {string} [chatId] Explicit destination for branch copies. Otherwise flush the loaded chat.
  */
-export async function saveItemizedPrompts(chatId) {
+export async function saveItemizedPrompts(chatId = itemizedPromptsChatId ?? getCurrentChatId()) {
     try {
         if (!chatId) {
             return;
         }
 
-        await promptStorage.setItem(chatId, itemizedPrompts);
+        // A load temporarily installs an empty array. Never persist that placeholder
+        // on pagehide, a failed read, or a switch to a different chat.
+        if (itemizedPromptLoad || (!itemizedPromptsDirty && !itemizedPromptsChatId)) return;
+
+        // Skip the IndexedDB write when the in-memory array is unchanged since the last
+        // load/save for this same chat. Writes to a different chat ID are always performed.
+        // The saved event is still emitted so listeners keep the same observable contract.
+        if (!itemizedPromptsDirty && itemizedPromptsChatId === chatId) {
+            await eventSource.emit(event_types.ITEMIZED_PROMPTS_SAVED, { chatId: chatId });
+            return;
+        }
+
+        const generation = itemizedPromptsGeneration;
+        const snapshot = structuredClone(itemizedPrompts);
+        const write = itemizedPromptWrites.then(() => promptStorage.setItem(chatId, snapshot));
+        itemizedPromptWrites = write.then(() => {}, () => {});
+        await write;
+        // Only saving the currently loaded chat means the in-memory array now matches storage
+        // for that chat. Bookmark/branch copies write the same array under a different chat ID
+        // and must not clear the pending dirty state of the current chat.
+        if (chatId === (itemizedPromptsChatId ?? getCurrentChatId()) && generation === itemizedPromptsGeneration) {
+            itemizedPromptsDirty = false;
+            itemizedPromptsChatId = chatId;
+        }
         await eventSource.emit(event_types.ITEMIZED_PROMPTS_SAVED, { chatId: chatId });
     } catch {
         console.log('Error saving itemized prompts for chat', chatId);
@@ -65,6 +125,7 @@ export async function saveItemizedPrompts(chatId) {
 export async function replaceItemizedPromptText(mesId, promptText) {
     if (!Array.isArray(itemizedPrompts)) {
         itemizedPrompts = [];
+        markItemizedPromptsDirty();
     }
 
     const itemizedPrompt = itemizedPrompts.find(x => x.mesId === mesId);
@@ -74,6 +135,7 @@ export async function replaceItemizedPromptText(mesId, promptText) {
     }
 
     itemizedPrompt.rawPrompt = promptText;
+    markItemizedPromptsDirty();
 }
 
 /**
@@ -86,7 +148,13 @@ export async function deleteItemizedPrompts(chatId) {
             return;
         }
 
-        await promptStorage.removeItem(chatId);
+        // Detach before queuing the removal so a concurrent flush cannot recreate it.
+        if (itemizedPromptsChatId === chatId || itemizedPromptLoad?.chatId === chatId) {
+            void loadItemizedPrompts(null);
+        }
+        const deletion = itemizedPromptWrites.then(() => promptStorage.removeItem(chatId));
+        itemizedPromptWrites = deletion.catch(() => {});
+        await deletion;
         await eventSource.emit(event_types.ITEMIZED_PROMPTS_DELETED, { chatId: chatId, all: false });
     } catch {
         console.log('Error deleting itemized prompts for chat', chatId);
@@ -98,8 +166,10 @@ export async function deleteItemizedPrompts(chatId) {
  */
 export async function clearItemizedPrompts() {
     try {
-        await promptStorage.clear();
-        itemizedPrompts = [];
+        void loadItemizedPrompts(null);
+        const clearing = itemizedPromptWrites.then(() => promptStorage.clear());
+        itemizedPromptWrites = clearing.catch(() => {});
+        await clearing;
         await eventSource.emit(event_types.ITEMIZED_PROMPTS_DELETED, { all: true });
     } catch {
         console.log('Error clearing itemized prompts');
@@ -355,6 +425,11 @@ export function initItemizedPrompts() {
     eventSource.on(event_types.GROUP_CHAT_DELETED, async (name) => {
         await deleteItemizedPrompts(name);
     });
+
+    // Flush any pending dirty state when the page is being unloaded/navigated away.
+    window.addEventListener('pagehide', () => {
+        if (itemizedPromptsDirty) void saveItemizedPrompts();
+    });
 }
 
 /**
@@ -379,6 +454,7 @@ export function swapItemizedPrompts(sourceMessageId, targetMessageId) {
     });
 
     itemizedPrompts.sort((a, b) => a.mesId - b.mesId);
+    markItemizedPromptsDirty();
 }
 
 /**
@@ -396,4 +472,5 @@ export function deleteItemizedPromptForMessage(messageId) {
     for (const prompt of itemizedPrompts.filter(x => x.mesId > messageId)) {
         prompt.mesId -= 1;
     }
+    markItemizedPromptsDirty();
 }

@@ -46,7 +46,7 @@ import {
 import { forceCharacterEditorTokenize, getCustomStoppingStrings, persona_description_positions, power_user } from './power-user.js';
 import { SECRET_KEYS, secret_state, writeSecret } from './secrets.js';
 
-import { getEventSourceStream } from './sse-stream.js';
+import { readEventSource } from './sse-stream.js';
 import {
     clamp,
     createThumbnail,
@@ -3154,23 +3154,26 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
     });
 
     if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
+        const rawError = await response.text();
+        const vertexStatus = response.headers.get('x-sillytavern-vertex-status');
+        if (vertexStatus && /^\d{3}$/.test(vertexStatus)) {
+            let data;
+            try { data = JSON.parse(rawError); } catch { /* The upstream may return a non-JSON error body. */ }
+            const detail = data?.message || getChatCompletionErrorMessage(data, response);
+            const message = t`Vertex AI returned HTTP ${vertexStatus} (${detail})`;
+            toastr.error(message, 'Chat Completion API');
+            throw new Error(message);
+        }
+        tryParseStreamingError(response, rawError);
         throw new Error(`Got response status ${response.status}`);
     }
     if (stream) {
-        const eventStream = getEventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const toolCalls = [];
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                const rawData = value.data;
-                if (rawData === '[DONE]') return;
+            for await (const rawData of readEventSource(response.body)) {
                 tryParseStreamingError(response, rawData);
                 const parsed = JSON.parse(rawData);
 
@@ -3233,17 +3236,17 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
         if (Array.isArray(inlineData) && inlineData.length > 0) {
             state.images.push(...inlineData.map(x => `data:${x.mimeType};base64,${x.data}`).filter(isDataURL));
         }
+        const parts = data?.candidates?.[0]?.content?.parts || [];
         if (show_thoughts) {
-            state.reasoning += (data?.candidates?.[0]?.content?.parts?.filter(x => x.thought)?.map(x => x.text)?.[0] || '');
+            state.reasoning += parts.filter(x => x.thought).map(x => x.text).join('');
         }
         // Extract thought signatures from streaming chunks (typically in final chunk)
-        const parts = data?.candidates?.[0]?.content?.parts || [];
         parts.forEach((part) => {
             if (part.thoughtSignature && typeof part.text === 'string') {
                 state.signature = part.thoughtSignature;
             }
         });
-        return data?.candidates?.[0]?.content?.parts?.filter(x => !x.thought)?.map(x => x.text)?.[0] || '';
+        return parts.filter(x => !x.thought).map(x => x.text).join('');
     } else if (chat_completion_source === chat_completion_sources.COHERE) {
         return data?.delta?.message?.content?.text || data?.delta?.message?.tool_plan || '';
     } else if (chat_completion_source === chat_completion_sources.DEEPSEEK) {

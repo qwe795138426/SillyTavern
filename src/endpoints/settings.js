@@ -46,6 +46,103 @@ function triggerAutoSave(handle) {
 }
 
 /**
+ * Per-file cache for settings preset directories, keyed by absolute file path.
+ * Stores the raw string and (lazily) the parsed value, invalidated by mtime+size so
+ * that saving a preset is reflected on the next request.
+ * @type {Map<string, {mtimeMs: number, size: number, content: string, parsed?: any, valid?: boolean}>}
+ */
+const presetFileCache = new Map();
+const MAX_PRESET_FILE_CACHE_ENTRIES = 4000;
+
+/**
+ * Reads and validates a preset file, using the mtime+size cache when possible.
+ * @param {string} filePath Absolute path to the file
+ * @param {string} encoding File encoding
+ * @returns {{content: string, valid: boolean}|null} Null if the file vanished or could not be read
+ */
+function readPresetFileCached(filePath, encoding) {
+    let stat;
+    try {
+        stat = fs.statSync(filePath);
+    } catch {
+        presetFileCache.delete(filePath);
+        return null;
+    }
+
+    const cached = presetFileCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.content !== undefined) {
+        return { content: cached.content, valid: cached.valid === true };
+    }
+
+    let content;
+    try {
+        content = fs.readFileSync(filePath, encoding);
+    } catch {
+        return null;
+    }
+    let valid = true;
+    try {
+        JSON.parse(content);
+    } catch {
+        valid = false;
+    }
+    presetFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, content, valid });
+    if (presetFileCache.size > MAX_PRESET_FILE_CACHE_ENTRIES) {
+        const oldestKey = presetFileCache.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== filePath) {
+            presetFileCache.delete(oldestKey);
+        }
+    }
+    return { content, valid };
+}
+
+/**
+ * Reads and parses a preset file, using the mtime+size cache when possible.
+ * The cached parsed object is shared; callers must treat it as read-only
+ * (the settings endpoint only serializes it into the HTTP response).
+ * @param {string} filePath Absolute path to the file
+ * @param {string} encoding File encoding
+ * @param {boolean} parseAsJson Whether to JSON.parse the content
+ * @returns {{ok: boolean, value?: any}} ok=false when the file vanished or failed to parse
+ */
+function readPresetParsedCached(filePath, encoding, parseAsJson) {
+    let stat;
+    try {
+        stat = fs.statSync(filePath);
+    } catch {
+        presetFileCache.delete(filePath);
+        return { ok: false };
+    }
+
+    const cached = presetFileCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.parsedOk !== undefined) {
+        return { ok: cached.parsedOk, value: cached.parsed };
+    }
+
+    let content;
+    try {
+        content = fs.readFileSync(filePath, encoding);
+    } catch {
+        return { ok: false };
+    }
+    let parsed;
+    try {
+        parsed = parseAsJson ? JSON.parse(content) : content;
+    } catch {
+        presetFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, content, parsed: undefined, parsedOk: false, valid: false });
+        return { ok: false };
+    }
+    presetFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, content, parsed, parsedOk: true, valid: true });
+    if (presetFileCache.size > MAX_PRESET_FILE_CACHE_ENTRIES) {
+        const oldestKey = presetFileCache.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== filePath) {
+            presetFileCache.delete(oldestKey);
+        }
+    }
+    return { ok: true, value: parsed };
+}
+
+/**
  * Reads and parses files from a directory.
  * @param {string} directoryPath Path to the directory
  * @param {string} fileExtension File extension
@@ -60,11 +157,9 @@ function readAndParseFromDirectory(directoryPath, fileExtension = '.json') {
     const parsedFiles = [];
 
     files.forEach(item => {
-        try {
-            const file = fs.readFileSync(path.join(directoryPath, item), 'utf-8');
-            parsedFiles.push(fileExtension == '.json' ? JSON.parse(file) : file);
-        } catch {
-            // skip
+        const result = readPresetParsedCached(path.join(directoryPath, item), 'utf-8', fileExtension == '.json');
+        if (result.ok) {
+            parsedFiles.push(result.value);
         }
     });
 
@@ -101,15 +196,16 @@ function readPresetsFromDirectory(directoryPath, options = {}) {
     const fileNames = [];
 
     files.forEach(item => {
-        try {
-            const file = fs.readFileSync(path.join(directoryPath, item), 'utf8');
-            JSON.parse(file);
-            fileContents.push(file);
-            fileNames.push(removeFileExtension ? item.replace(/\.[^/.]+$/, '') : item);
-        } catch {
-            // skip
-            console.warn(`${item} is not a valid JSON`);
+        const result = readPresetFileCached(path.join(directoryPath, item), 'utf8');
+        if (result === null) {
+            return;
         }
+        if (!result.valid) {
+            console.warn(`${item} is not a valid JSON`);
+            return;
+        }
+        fileContents.push(result.content);
+        fileNames.push(removeFileExtension ? item.replace(/\.[^/.]+$/, '') : item);
     });
 
     return { fileContents, fileNames };
@@ -175,13 +271,22 @@ function isDuplicateBackup(handle, sourceFile) {
  * @param {string} file2 File path
  */
 function areFilesEqual(file1, file2) {
-    if (!fs.existsSync(file1) || !fs.existsSync(file2)) {
+    let stat1, stat2;
+    try {
+        stat1 = fs.statSync(file1);
+        stat2 = fs.statSync(file2);
+    } catch {
+        return false;
+    }
+
+    // A cheap size check avoids reading both (potentially ~1.2MB) files when they differ.
+    if (stat1.size !== stat2.size) {
         return false;
     }
 
     const content1 = fs.readFileSync(file1);
     const content2 = fs.readFileSync(file2);
-    return content1.toString() === content2.toString();
+    return content1.equals(content2);
 }
 
 /**
@@ -191,10 +296,15 @@ function areFilesEqual(file1, file2) {
  */
 function getLatestBackup(handle) {
     const userDirectories = getUserDirectories(handle);
-    const backupFiles = fs.readdirSync(userDirectories.backups)
-        .filter(x => x.startsWith(getSettingsBackupFilePrefix(handle)))
-        .map(x => ({ name: x, ctime: fs.statSync(path.join(userDirectories.backups, x)).ctimeMs }));
-    const latestBackup = backupFiles.sort((a, b) => b.ctime - a.ctime)[0]?.name;
+    const prefix = getSettingsBackupFilePrefix(handle);
+    // Backup filenames embed a sortable timestamp: `${prefix}YYYYMMDD-HHmmss.json`.
+    // Picking the lexicographically greatest name avoids a statSync per backup file.
+    let latestBackup = null;
+    for (const name of fs.readdirSync(userDirectories.backups)) {
+        if (name.startsWith(prefix) && (latestBackup === null || name > latestBackup)) {
+            latestBackup = name;
+        }
+    }
     if (!latestBackup) {
         return null;
     }
@@ -206,7 +316,7 @@ export const router = express.Router();
 router.post('/save', function (request, response) {
     try {
         const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
-        writeFileAtomicSync(pathToSettings, JSON.stringify(request.body, null, 4), 'utf8');
+        writeFileAtomicSync(pathToSettings, JSON.stringify(request.body), 'utf8');
         triggerAutoSave(request.user.profile.handle);
         response.send({ result: 'ok' });
     } catch (err) {
@@ -216,11 +326,11 @@ router.post('/save', function (request, response) {
 });
 
 // Wintermute's code
-router.post('/get', (request, response) => {
+router.post('/get', async (request, response) => {
     let settings;
     try {
         const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
-        settings = fs.readFileSync(pathToSettings, 'utf8');
+        settings = await fs.promises.readFile(pathToSettings, 'utf8');
     } catch (e) {
         return response.sendStatus(500);
     }
@@ -250,8 +360,7 @@ router.post('/get', (request, response) => {
             sortFunction: sortByName(request.user.directories.koboldAI_Settings), removeFileExtension: true,
         });
 
-    const worldFiles = fs
-        .readdirSync(request.user.directories.worlds)
+    const worldFiles = (await fs.promises.readdir(request.user.directories.worlds))
         .filter(file => path.extname(file).toLowerCase() === '.json')
         .sort((a, b) => a.localeCompare(b));
     const world_names = worldFiles.map(item => path.parse(item).name);
@@ -297,14 +406,14 @@ router.post('/get', (request, response) => {
 
 router.post('/get-snapshots', async (request, response) => {
     try {
-        const snapshots = fs.readdirSync(request.user.directories.backups);
+        const snapshots = await fs.promises.readdir(request.user.directories.backups);
         const userFilesPattern = getSettingsBackupFilePrefix(request.user.profile.handle);
         const userSnapshots = snapshots.filter(x => x.startsWith(userFilesPattern));
 
-        const result = userSnapshots.map(x => {
-            const stat = fs.statSync(path.join(request.user.directories.backups, x));
+        const result = await Promise.all(userSnapshots.map(async x => {
+            const stat = await fs.promises.stat(path.join(request.user.directories.backups, x));
             return { date: stat.ctimeMs, name: x, size: stat.size };
-        });
+        }));
 
         response.json(result);
     } catch (error) {

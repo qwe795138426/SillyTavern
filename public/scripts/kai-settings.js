@@ -19,7 +19,7 @@ import { autoSelectInstructPreset } from './instruct-mode.js';
 import {
     power_user,
 } from './power-user.js';
-import { getEventSourceStream } from './sse-stream.js';
+import { readEventSource } from './sse-stream.js';
 import { getSortableDelay, versionCompare } from './utils.js';
 
 export let koboldai_settings;
@@ -237,17 +237,10 @@ export async function generateKoboldWithStreaming(generate_data, signal) {
         tryParseStreamingError(response, await response.text());
         throw new Error(`Got response status ${response.status}`);
     }
-    const eventStream = getEventSourceStream();
-    response.body.pipeThrough(eventStream);
-    const reader = eventStream.readable.getReader();
-
     return async function* streamData() {
         let text = '';
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) return;
-
-            const data = JSON.parse(value.data);
+        for await (const rawData of readEventSource(response.body)) {
+            const data = JSON.parse(rawData);
             if (data?.token) {
                 text += data.token;
             }

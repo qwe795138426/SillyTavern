@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import process from 'node:process';
 import util from 'node:util';
 import express from 'express';
-import fetch from 'node-fetch';
+import fetch, { FetchError } from 'node-fetch';
 import urlJoin from 'url-join';
 
 import {
@@ -737,6 +737,19 @@ async function sendMakerSuiteRequest(request, response) {
             signal: controller.signal,
         });
 
+        if (useVertexAi && !generateResponse.ok) {
+            const errorBody = Buffer.from(await generateResponse.arrayBuffer());
+            const upstreamStatus = generateResponse.status;
+            console.warn(`${apiName} API returned HTTP ${upstreamStatus}`);
+            response.set('X-SillyTavern-Vertex-Status', String(upstreamStatus));
+            const retryAfter = generateResponse.headers.get('retry-after');
+            if (retryAfter) response.set('Retry-After', retryAfter);
+            const mimeType = generateResponse.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+            response.type(mimeType === 'application/json' || mimeType?.endsWith('+json') ? 'application/json' : 'text/plain');
+            // Preserve the Basic auth session when the upstream rejects its own credentials.
+            return response.status(upstreamStatus === 401 ? 400 : upstreamStatus).end(errorBody);
+        }
+
         if (stream) {
             try {
                 // Pipe remote SSE stream to Express response
@@ -785,6 +798,12 @@ async function sendMakerSuiteRequest(request, response) {
             return response.send(reply);
         }
     } catch (error) {
+        if (useVertexAi && error instanceof FetchError && error.type === 'system' && !response.headersSent) {
+            if (response.destroyed) return;
+            const code = error.code || 'FETCH_ERROR';
+            console.error('SillyTavern connection to Vertex AI failed', code);
+            return response.status(502).json({ error: { code, message: `SillyTavern could not complete the connection to Vertex AI (${code}).` } });
+        }
         console.error(`Error communicating with ${apiName} API:`, error);
         if (!response.headersSent) {
             return response.status(500).send({ error: true });

@@ -129,11 +129,50 @@ export function getBasicAuthHeader(auth) {
 }
 
 /**
+ * TTL for the cached version info (milliseconds).
+ */
+const VERSION_CACHE_TTL_MS = 60_000;
+
+/**
+ * In-process cache for getVersion(). Concurrent callers share the pending promise.
+ * @type {{value: object|null, timestamp: number, pending: Promise<object>|null}}
+ */
+const VERSION_CACHE = { value: null, timestamp: 0, pending: null };
+
+/**
  * Returns the version of the running instance. Get the version from the package.json file and the git revision.
  * Also returns the agent string for the Horde API.
+ * The result is cached for a short TTL because each call spawns several git subprocesses (~22-28ms).
+ * `isLatest` may therefore be up to `VERSION_CACHE_TTL_MS` stale, which is acceptable.
  * @returns {Promise<{agent: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isLatest: boolean}>} Version info object
  */
 export async function getVersion() {
+    const now = Date.now();
+    if (VERSION_CACHE.value && now - VERSION_CACHE.timestamp < VERSION_CACHE_TTL_MS) {
+        return VERSION_CACHE.value;
+    }
+
+    // Cache the in-flight promise so concurrent callers share one computation.
+    if (VERSION_CACHE.pending) {
+        return VERSION_CACHE.pending;
+    }
+
+    VERSION_CACHE.pending = computeVersion();
+    try {
+        const value = await VERSION_CACHE.pending;
+        VERSION_CACHE.value = value;
+        VERSION_CACHE.timestamp = Date.now();
+        return value;
+    } finally {
+        VERSION_CACHE.pending = null;
+    }
+}
+
+/**
+ * Computes fresh version info (uncached).
+ * @returns {Promise<{agent: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isLatest: boolean}>}
+ */
+async function computeVersion() {
     let pkgVersion = 'UNKNOWN';
     let gitRevision = null;
     let gitBranch = null;
@@ -648,7 +687,20 @@ export function generateTimestamp() {
 }
 
 /**
+ * Escapes a string so it can be embedded in a regular expression as a literal.
+ * @param {string} value Raw string
+ * @returns {string} Escaped string
+ */
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
  * Remove old backups with the given prefix from a specified directory.
+ * Only files that both start with the prefix and end with a backup timestamp suffix
+ * (`YYYYMMDD-HHmmss.json` / `YYYYMMDD-HHmmss.jsonl`) are considered: anything else
+ * (foreign prefix, missing timestamp, other extension) is neither counted nor deleted.
+ * Settings backups use `.json`, chat backups use `.jsonl`, so both extensions are accepted.
  * @param {string} directory The root directory to remove backups from.
  * @param {string} prefix File prefix to filter backups by.
  * @param {number?} limit Maximum number of backups to keep. If null, the limit is determined by the `backups.common.numberOfBackups` config value.
@@ -656,20 +708,40 @@ export function generateTimestamp() {
 export function removeOldBackups(directory, prefix, limit = null) {
     const MAX_BACKUPS = limit ?? Number(getConfigValue('backups.common.numberOfBackups', 50, 'number'));
 
-    let files = fs.readdirSync(directory).filter(f => f.startsWith(prefix));
+    // A negative or non-numeric limit means "keep everything". Guard against it here
+    // as well, so a bad config value can never wipe the backup directory.
+    if (!Number.isFinite(MAX_BACKUPS) || MAX_BACKUPS < 0) {
+        return;
+    }
+
+    // Backup file names embed a zero-padded YYYYMMDD-HHmmss timestamp, so sorting
+    // by that suffix is equivalent to sorting by creation time. This avoids a
+    // statSync call per file on every single backup write.
+    // The strict pattern guarantees this function can never delete a file that is not
+    // a timestamped backup of this exact prefix, even if callers pass a short prefix.
+    const backupPattern = new RegExp(`^${escapeRegExp(prefix)}.*\\d{8}-\\d{6}\\.(?:json|jsonl)$`);
+    const files = fs.readdirSync(directory).filter(f => backupPattern.test(f));
     if (files.length > MAX_BACKUPS) {
-        files = files.map(f => path.join(directory, f));
-        files.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs);
+        files.sort((a, b) => getBackupTimestamp(b).localeCompare(getBackupTimestamp(a), 'en'));
 
-        while (files.length > MAX_BACKUPS) {
-            const oldest = files.shift();
-            if (!oldest) {
-                break;
+        for (const file of files.slice(MAX_BACKUPS)) {
+            try {
+                fs.unlinkSync(path.join(directory, file));
+            } catch (error) {
+                console.error(`Failed to remove old backup ${file}:`, error.message);
             }
-
-            fs.unlinkSync(oldest);
         }
     }
+}
+
+/**
+ * Extracts the sortable timestamp suffix from a backup file name.
+ * @param {string} fileName Backup file name
+ * @returns {string} Timestamp (YYYYMMDD-HHmmss) or the file name if it cannot be parsed
+ */
+function getBackupTimestamp(fileName) {
+    const match = fileName.match(/(\d{8}-\d{6})(?:\.[^.]+)?$/);
+    return match ? match[1] : fileName;
 }
 
 /**
@@ -1145,6 +1217,90 @@ export function setupLogLevel() {
 /**
  * MemoryLimitedMap class that limits the memory usage of string values.
  */
+/**
+ * A Map-backed LRU with a total byte budget. Reading a key refreshes its
+ * recency; when the budget is exceeded the oldest (least recently used)
+ * entries are evicted. Entries larger than the whole budget are not cached.
+ */
+export class ByteBudgetLru {
+    /**
+     * @param {number} maxBytes Maximum total bytes across all entries
+     */
+    constructor(maxBytes) {
+        this.maxBytes = maxBytes;
+        this.currentBytes = 0;
+        /** @type {Map<string, {value: any, bytes: number}>} */
+        this.map = new Map();
+    }
+
+    /**
+     * @param {string} key Cache key
+     * @returns {any | undefined} Cached value
+     */
+    get(key) {
+        const entry = this.map.get(key);
+        if (!entry) {
+            return undefined;
+        }
+        // Refresh recency by re-inserting at the end of the Map.
+        this.map.delete(key);
+        this.map.set(key, entry);
+        return entry.value;
+    }
+
+    /**
+     * @param {string} key Cache key
+     * @param {any} value Value to cache
+     * @param {number} bytes Estimated byte size of the value
+     */
+    set(key, value, bytes) {
+        if (!Number.isFinite(bytes) || bytes < 0) {
+            bytes = 0;
+        }
+        if (this.map.has(key)) {
+            const old = this.map.get(key);
+            this.currentBytes -= old.bytes;
+            this.map.delete(key);
+        }
+        // An entry bigger than the whole budget can never fit; skip it so it
+        // does not evict everything else only to be evicted itself.
+        if (bytes > this.maxBytes) {
+            return;
+        }
+        while (this.currentBytes + bytes > this.maxBytes && this.map.size > 0) {
+            const oldestKey = this.map.keys().next().value;
+            const oldest = this.map.get(oldestKey);
+            this.map.delete(oldestKey);
+            this.currentBytes -= oldest.bytes;
+        }
+        this.map.set(key, { value, bytes });
+        this.currentBytes += bytes;
+    }
+
+    /**
+     * @param {string} key Cache key
+     * @returns {boolean} Whether an entry was removed
+     */
+    delete(key) {
+        const entry = this.map.get(key);
+        if (!entry) {
+            return false;
+        }
+        this.map.delete(key);
+        this.currentBytes -= entry.bytes;
+        return true;
+    }
+
+    clear() {
+        this.map.clear();
+        this.currentBytes = 0;
+    }
+
+    get size() {
+        return this.map.size;
+    }
+}
+
 export class MemoryLimitedMap {
     /**
      * Creates an instance of MemoryLimitedMap.

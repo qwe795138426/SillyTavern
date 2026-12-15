@@ -11,7 +11,6 @@ import https from 'node:https';
 import cors from 'cors';
 import { csrfSync } from 'csrf-sync';
 import express from 'express';
-import compression from 'compression';
 import cookieSession from 'cookie-session';
 import multer from 'multer';
 import responseTime from 'response-time';
@@ -50,6 +49,7 @@ import multerMonkeyPatch from './middleware/multerMonkeyPatch.js';
 import initRequestProxy from './request-proxy.js';
 import initPrivateRequestFilter from './private-request-filter.js';
 import cacheBuster from './middleware/cacheBuster.js';
+import compression from './middleware/compression.js';
 import corsProxyMiddleware from './middleware/corsProxy.js';
 import hostWhitelistMiddleware from './middleware/hostWhitelist.js';
 import userCssMiddleware from './middleware/userCss.js';
@@ -104,7 +104,13 @@ const app = express();
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
-app.use(compression());
+app.use(compression({
+    enabled: getConfigValue('performance.responseCompression.enabled', true, 'boolean'),
+    threshold: getConfigValue('performance.responseCompression.threshold', 1024, 'number'),
+    zstdLevel: getConfigValue('performance.responseCompression.zstdLevel', 3, 'number'),
+    gzipLevel: getConfigValue('performance.responseCompression.gzipLevel', 3, 'number'),
+    brotliQuality: getConfigValue('performance.responseCompression.brotliQuality', 4, 'number'),
+}));
 app.use(responseTime());
 
 app.use(bodyParser.json({ limit: '500mb' }));
@@ -239,7 +245,24 @@ app.get('/login', loginPageMiddleware);
 const webpackMiddleware = getWebpackServeMiddleware();
 app.use(webpackMiddleware);
 app.use(userCssMiddleware);
-app.use(express.static(path.join(serverDirectory, 'public'), {}));
+
+// Static frontend assets. HTML/JS/CSS/sourcemaps must be revalidated on every
+// request (`Cache-Control: no-cache` keeps ETag/304 revalidation) so that a
+// frontend update is picked up immediately even on plain HTTP LAN setups where
+// `Clear-Site-Data` is ignored. Immutable binary assets (images, fonts, audio)
+// keep the configured browser cache lifetime.
+const NO_CACHE_EXTENSIONS = new Set(['.html', '.htm', '.js', '.mjs', '.cjs', '.css', '.map']);
+const STATIC_ASSETS_CACHE_MAX_AGE = getConfigValue('performance.staticAssetsCacheMaxAge', '1h');
+app.use(express.static(path.join(serverDirectory, 'public'), {
+    maxAge: STATIC_ASSETS_CACHE_MAX_AGE,
+    setHeaders: (response, filePath) => {
+        if (NO_CACHE_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
+            // Set before `send` adds its max-age header; `send` only fills in
+            // Cache-Control when it is not already present, so this wins.
+            response.setHeader('Cache-Control', 'no-cache');
+        }
+    },
+}));
 
 // Public API
 app.use('/api/users', usersPublicRouter);
@@ -282,7 +305,31 @@ setupPrivateEndpoints(app);
  * @returns {Promise<void>}
  */
 async function preSetupTasks() {
-    const version = await getVersion();
+    // Lightweight timing of each pre-setup step, gated behind ST_PERF_STARTUP so it
+    // never shows up for regular users. Helps identify which startup step is slow
+    // (migrations, disk cache verify, content seeding, plugin load, webpack build...).
+    const logStartupTiming = !!process.env.ST_PERF_STARTUP;
+    /**
+     * Runs a startup step and optionally logs how long it took.
+     * @template T
+     * @param {string} label Step label
+     * @param {() => T | Promise<T>} fn Step function
+     * @returns {Promise<T>} Step result
+     */
+    const timedStep = async (label, fn) => {
+        if (!logStartupTiming) {
+            return await fn();
+        }
+        const start = performance.now();
+        try {
+            return await fn();
+        } finally {
+            const ms = (performance.now() - start).toFixed(1);
+            console.log(`[startup] ${label}: ${ms}ms`);
+        }
+    };
+
+    const version = await timedStep('getVersion', () => getVersion());
 
     // Print formatted header
     console.log();
@@ -299,18 +346,18 @@ async function preSetupTasks() {
     console.log();
 
     const directories = await getUserDirectoriesList();
-    await migrateGroupChatsMetadataFormat(directories);
-    await checkForNewContent(directories);
-    await diskCache.verify(directories);
+    await timedStep('migrateGroupChatsMetadataFormat', () => migrateGroupChatsMetadataFormat(directories));
+    await timedStep('checkForNewContent', () => checkForNewContent(directories));
+    await timedStep('diskCache.verify', () => diskCache.verify(directories));
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();
 
-    await settingsInit();
-    await statsInit();
+    await timedStep('settingsInit', () => settingsInit());
+    await timedStep('statsInit', () => statsInit());
 
     const pluginsDirectory = path.join(serverDirectory, 'plugins');
-    const cleanupPlugins = await loadPlugins(app, pluginsDirectory);
+    const cleanupPlugins = await timedStep('loadPlugins', () => loadPlugins(app, pluginsDirectory));
     const consoleTitle = process.title;
 
     let isExiting = false;
@@ -351,7 +398,7 @@ async function preSetupTasks() {
     initRequestProxy({ enabled: cliArgs.requestProxyEnabled, url: cliArgs.requestProxyUrl, bypass: cliArgs.requestProxyBypass, enableKeepAlive: cliArgs.enableKeepAlive, privateRequestFilterEnabled: requestFilterOptions.enabled });
 
     // Wait for frontend libs to compile
-    await webpackMiddleware.runWebpackCompiler({ pruneCache: true });
+    await timedStep('webpackCompiler', () => webpackMiddleware.runWebpackCompiler({ pruneCache: true }));
 }
 
 /**

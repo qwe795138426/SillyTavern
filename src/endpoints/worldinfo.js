@@ -5,7 +5,16 @@ import express from 'express';
 import sanitize from 'sanitize-filename';
 import _ from 'lodash';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
-import { tryParse } from '../util.js';
+import { tryParse, isPathUnderParent, ByteBudgetLru } from '../util.js';
+
+const worldInfoJsonCache = new ByteBudgetLru(64 * 1024 * 1024);
+
+/**
+ * Cache of the World Info list metadata keyed by path and file revision.
+ * @type {Map<string, {revision: string, data: object}>}
+ */
+const worldInfoListCache = new Map();
+const WORLD_INFO_CACHE_MAX_ENTRIES = 100;
 
 /**
  * Reads a World Info file and returns its contents
@@ -46,16 +55,31 @@ router.post('/list', async (request, response) => {
         for (const file of jsonFiles) {
             try {
                 const filePath = path.join(request.user.directories.worlds, file.name);
-                const fileContents = await fs.promises.readFile(filePath, 'utf8');
-                const fileContentsParsed = tryParse(fileContents) || {};
-                const fileExtensions = fileContentsParsed?.extensions || {};
-                const fileNameWithoutExt = path.parse(file.name).name;
-                const fileData = {
-                    file_id: fileNameWithoutExt,
-                    name: fileContentsParsed?.name || fileNameWithoutExt,
-                    extensions: _.isObjectLike(fileExtensions) ? fileExtensions : {},
-                };
-                data.push(fileData);
+                const fileStat = await fs.promises.stat(filePath);
+                const cached = worldInfoListCache.get(filePath);
+
+                let fileData;
+                const revision = `${fileStat.ino}:${fileStat.ctimeMs}:${fileStat.mtimeMs}:${fileStat.size}`;
+                if (cached?.revision === revision) {
+                    fileData = cached.data;
+                } else {
+                    const fileContents = await fs.promises.readFile(filePath, 'utf8');
+                    const fileContentsParsed = tryParse(fileContents) || {};
+                    const fileExtensions = fileContentsParsed?.extensions || {};
+                    const fileNameWithoutExt = path.parse(file.name).name;
+                    fileData = {
+                        file_id: fileNameWithoutExt,
+                        name: fileContentsParsed?.name || fileNameWithoutExt,
+                        extensions: _.isObjectLike(fileExtensions) ? fileExtensions : {},
+                    };
+
+                    if (worldInfoListCache.size >= WORLD_INFO_CACHE_MAX_ENTRIES) {
+                        worldInfoListCache.clear();
+                    }
+                    worldInfoListCache.set(filePath, { revision, data: fileData });
+                }
+
+                data.push({ ...fileData });
             } catch (err) {
                 console.warn(`Error reading or parsing World Info file ${file.name}:`, err);
             }
@@ -68,14 +92,43 @@ router.post('/list', async (request, response) => {
     }
 });
 
-router.post('/get', (request, response) => {
+router.post('/get', async (request, response) => {
     if (!request.body?.name) {
         return response.sendStatus(400);
     }
 
-    const file = readWorldInfoFile(request.user.directories, request.body.name, true);
+    const filename = sanitize(`${request.body.name}.json`);
+    const filePath = path.join(request.user.directories.worlds, filename);
 
-    return response.send(file);
+    try {
+        const fileStat = await fs.promises.stat(filePath);
+        const cached = worldInfoJsonCache.get(filePath);
+
+        const revision = `${fileStat.ino}:${fileStat.ctimeMs}:${fileStat.mtimeMs}:${fileStat.size}`;
+        if (cached?.revision === revision) {
+            return response.type('json').send(cached.json);
+        }
+
+        // Read asynchronously so a large world info file (several MB) never blocks
+        // the event loop for other requests while it is parsed.
+        const worldInfoText = await fs.promises.readFile(filePath, 'utf8');
+        const file = JSON.parse(worldInfoText);
+        const json = JSON.stringify(file);
+
+        worldInfoJsonCache.set(filePath, { revision, json }, Buffer.byteLength(json));
+
+        return response.type('json').send(json);
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            // Drop any stale cache entry for a file that no longer exists.
+            worldInfoJsonCache.delete(filePath);
+            console.error(`World info file ${filename} doesn't exist.`);
+            return response.type('json').send({ entries: {} });
+        }
+
+        console.error('Error reading World Info file:', error);
+        return response.sendStatus(500);
+    }
 });
 
 router.post('/delete', (request, response) => {
@@ -86,6 +139,14 @@ router.post('/delete', (request, response) => {
     const worldInfoName = request.body.name;
     const filename = sanitize(`${worldInfoName}.json`);
     const pathToWorldInfo = path.join(request.user.directories.worlds, filename);
+
+    // Defense in depth: never delete a file that resolves outside the worlds directory.
+    // sanitize() strips path separators, but this guarantees a stray config/settings file
+    // can never be removed by a crafted name.
+    if (!isPathUnderParent(request.user.directories.worlds, pathToWorldInfo)) {
+        console.warn('World info delete: refused path outside worlds directory:', pathToWorldInfo);
+        return response.sendStatus(400);
+    }
 
     if (!fs.existsSync(pathToWorldInfo)) {
         throw new Error(`World info file ${filename} doesn't exist.`);

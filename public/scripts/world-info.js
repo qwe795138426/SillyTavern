@@ -1,6 +1,6 @@
 import { Fuse } from '../lib.js';
 
-import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
+import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character, ensureCharacterJsonData } from '../script.js';
 import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
@@ -80,7 +80,9 @@ export let world_info_use_group_scoring = false;
 export let world_info_character_strategy = world_info_insertion_strategy.character_first;
 export let world_info_budget_cap = 0;
 export let world_info_max_recursion_steps = 0;
-const saveWorldDebounced = debounce(async (name, data) => await _save(name, data), debounce_timeout.relaxed);
+const saveWorldDebounced = new Map();
+const worldInfoLoads = new Map();
+const worldInfoWrites = new Map();
 const saveSettingsDebounced = debounce(() => {
     Object.assign(world_info, { globalSelect: selected_world_info });
     saveSettings();
@@ -2042,20 +2044,27 @@ export async function loadWorldInfo(name) {
         return worldInfoCache.get(name);
     }
 
-    const response = await fetch('/api/worldinfo/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name }),
-        cache: 'no-cache',
-    });
-
-    if (response.ok) {
-        const data = await response.json();
-        worldInfoCache.set(name, data);
-        return data;
+    let request = worldInfoLoads.get(name);
+    if (!request) {
+        request = fetch('/api/worldinfo/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ name }),
+            cache: 'no-cache',
+        }).then(async response => {
+            if (!response.ok) return;
+            const data = await response.json();
+            // A save or deletion may have superseded this read.
+            if (worldInfoLoads.get(name) === request) worldInfoCache.set(name, data);
+        });
+        worldInfoLoads.set(name, request);
     }
-
-    return null;
+    try {
+        await request;
+        return worldInfoCache.get(name) ?? null;
+    } finally {
+        if (worldInfoLoads.get(name) === request) worldInfoLoads.delete(name);
+    }
 }
 
 export async function updateWorldInfoList() {
@@ -4148,15 +4157,28 @@ export function createWorldInfoEntry(_name, data) {
     return newEntry;
 }
 
-async function _save(name, data) {
-    // Prevent double saving if both immediate and debounced save are called
-    cancelDebounce(saveWorldDebounced);
+function cancelWorldSave(name) {
+    cancelDebounce(saveWorldDebounced.get(name));
+    saveWorldDebounced.delete(name);
+}
 
-    await fetch('/api/worldinfo/edit', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name, data: data }),
-    });
+// Serialize only network writes to one file. Event listeners may themselves save it.
+async function queueWorldWrite(name, endpoint, body) {
+    const send = () => fetch(endpoint, { method: 'POST', headers: getRequestHeaders(), body });
+    const previous = worldInfoWrites.get(name);
+    const request = previous ? previous.then(send, send) : send();
+    worldInfoWrites.set(name, request);
+    try {
+        return await request;
+    } finally {
+        if (worldInfoWrites.get(name) === request) worldInfoWrites.delete(name);
+    }
+}
+
+async function _save(name, data) {
+    cancelWorldSave(name);
+    const response = await queueWorldWrite(name, '/api/worldinfo/edit', JSON.stringify({ name, data }));
+    if (!response.ok) throw new Error(`Failed to save world info: HTTP ${response.status}`);
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
 }
 
@@ -4180,13 +4202,20 @@ export async function saveWorldInfo(name, data, immediately = false) {
     }
 
     // Update cache immediately, so any future call can pull from this
+    worldInfoLoads.delete(name);
     worldInfoCache.set(name, data);
 
     if (immediately) {
         return await _save(name, data);
     }
 
-    saveWorldDebounced(name, data);
+    if (!saveWorldDebounced.has(name)) {
+        saveWorldDebounced.set(name, debounce(value => _save(name, value).catch(error => {
+            console.error(error);
+            toastr.error(t`Failed to save world info`);
+        }), debounce_timeout.relaxed));
+    }
+    saveWorldDebounced.get(name)(data);
 }
 
 async function renameWorldInfo(name, data) {
@@ -4348,19 +4377,15 @@ export async function deleteWorldInfo(worldInfoName) {
         return false;
     }
 
-    const response = await fetch('/api/worldinfo/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: worldInfoName }),
-    });
+    cancelWorldSave(worldInfoName);
+    const response = await queueWorldWrite(worldInfoName, '/api/worldinfo/delete', JSON.stringify({ name: worldInfoName }));
 
     if (!response.ok) {
         return false;
     }
 
-    if (worldInfoCache.has(worldInfoName)) {
-        worldInfoCache.delete(worldInfoName);
-    }
+    worldInfoLoads.delete(worldInfoName);
+    worldInfoCache.delete(worldInfoName);
 
     const existingWorldIndex = selected_world_info.findIndex((e) => e === worldInfoName);
     if (existingWorldIndex !== -1) {
@@ -5915,6 +5940,8 @@ export async function importWorldInfo(file) {
         const data = await result.json();
 
         if (data.name) {
+            worldInfoLoads.delete(data.name);
+            worldInfoCache.delete(data.name);
             await updateWorldInfoList();
 
             const newIndex = world_names.indexOf(data.name);
@@ -6106,18 +6133,20 @@ export async function charUpdatePrimaryWorld(name) {
     }
 
     if (previousValue && !name) {
+        const character = characters[this_chid];
         try {
-            // Dirty hack to remove embedded lorebook from character JSON data.
-            const data = JSON.parse(String($('#character_json_data').val()));
-
-            if (data?.data?.character_book) {
-                data.data.character_book = undefined;
-            }
-
-            $('#character_json_data').val(JSON.stringify(data));
+            const jsonData = await ensureCharacterJsonData(this_chid);
+            if (characters[this_chid] !== character || menu_type === 'create' || $('#character_world').val()) return;
+            const data = JSON.parse(jsonData);
+            if (data?.data) delete data.data.character_book;
+            // The editor reads the cached raw card again before building FormData.
+            character.json_data = JSON.stringify(data);
+            $('#character_json_data').val(character.json_data);
             toastr.info(t`Embedded lorebook will be removed from this character.`);
         } catch {
-            console.error('Failed to parse character JSON data.');
+            if (character === characters[this_chid] && !$('#character_world').val()) $('#character_world').val(previousValue);
+            toastr.error(t`Failed to load character data`);
+            return;
         }
     }
 

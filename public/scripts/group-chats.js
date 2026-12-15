@@ -199,16 +199,13 @@ async function loadGroupChat(chatId) {
         body: JSON.stringify({ id: chatId }),
     });
 
-    if (response.ok) {
-        const data = await response.json();
-        if (!Array.isArray(data)) {
-            return [];
-        }
-        return data;
-    }
-
-    return [];
+    if (!response.ok) throw new Error(`Could not load group chat: HTTP ${response.status}`);
+    const data = await response.json();
+    if (!Array.isArray(data)) throw new Error('Invalid group chat response');
+    return data;
 }
+
+let groupChatLoadGeneration = 0;
 
 /**
  * Validates a group by checking if all members exist and removing duplicates.
@@ -259,14 +256,26 @@ export async function getGroupChat(groupId, reload = false) {
         return;
     }
 
-    // Run validation before any loading
+    const generation = ++groupChatLoadGeneration;
+    const chat_id = group.chat_id;
+    const isCurrent = () => generation === groupChatLoadGeneration && selected_group === groupId && getCurrentChatId() === chat_id;
     await validateGroup(group);
     await unshallowGroupMembers(groupId);
+    if (!isCurrent()) return;
 
-    const chat_id = group.chat_id;
-    const data = await loadGroupChat(chat_id);
+    let data;
+    try {
+        data = await loadGroupChat(chat_id);
+    } catch (error) {
+        if (isCurrent()) {
+            console.error(error);
+            toastr.error(t`Chat could not be loaded`);
+        }
+        return;
+    }
+    if (!isCurrent()) return;
     const metadata = data?.[0]?.chat_metadata ?? {};
-    const freshChat = !metadata.tainted && (!Array.isArray(data) || !data.length);
+    const freshChat = !metadata.tainted && !data.length;
 
     // Remove chat file header if present
     if (Array.isArray(data) && data.length && Object.hasOwn(data[0], 'chat_metadata')) {
@@ -278,7 +287,8 @@ export async function getGroupChat(groupId, reload = false) {
         metadata.integrity = uuidv4();
     }
 
-    await loadItemizedPrompts(getCurrentChatId());
+    await loadItemizedPrompts(chat_id);
+    if (!isCurrent()) return;
 
     if (group && Array.isArray(group.members) && freshChat) {
         chat.splice(0, chat.length);
@@ -290,6 +300,7 @@ export async function getGroupChat(groupId, reload = false) {
             }
 
             const mes = await getFirstCharacterMessage(character);
+            if (!isCurrent()) return;
 
             // No first message
             if (!(mes?.mes)) {
@@ -298,8 +309,10 @@ export async function getGroupChat(groupId, reload = false) {
 
             chat.push(mes);
             await eventSource.emit(event_types.MESSAGE_RECEIVED, (chat.length - 1), 'first_message');
+            if (!isCurrent()) return;
             addOneMessage(mes);
             await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
+            if (!isCurrent()) return;
         }
         await saveGroupChat(groupId, false);
     } else if (Array.isArray(data) && data.length) {
@@ -309,6 +322,7 @@ export async function getGroupChat(groupId, reload = false) {
         await printMessages();
     }
 
+    if (!isCurrent()) return;
     updateChatMetadata(metadata, true);
 
     if (reload) {

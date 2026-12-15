@@ -273,7 +273,7 @@ import { extractReasoningFromData, extractReasoningSignatureFromData, initReason
 import { accountStorage } from './scripts/util/AccountStorage.js';
 import { initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar } from './scripts/welcome-screen.js';
 import { initDataMaid } from './scripts/data-maid.js';
-import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, promptItemize, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts } from './scripts/itemized-prompts.js';
+import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, markItemizedPromptsDirty, promptItemize, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts } from './scripts/itemized-prompts.js';
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
@@ -732,9 +732,16 @@ async function firstLoadInit() {
     addDOMPurifyHooks();
     reloadMarkdownProcessor();
     applyBrowserFixes();
-    await getClientVersion();
-    await initSecrets();
-    await readSecretState();
+    // These three initializers only touch independent state: getClientVersion updates the
+    // version labels, initSecrets registers DOM handlers, and readSecretState fetches the
+    // secret list. None of them reads data written by the others, so they can run
+    // concurrently. initLocales stays after readSecretState because it calls
+    // updateSecretDisplay, which reads the secret state loaded above.
+    await Promise.all([
+        getClientVersion(),
+        initSecrets(),
+        readSecretState(),
+    ]);
     await initLocales();
     initChatUtilities();
     initDefaultSlashCommands();
@@ -756,8 +763,10 @@ async function firstLoadInit() {
     initTags();
     initBookmarks();
     await getUserAvatars(true, user_avatar);
-    await getCharacters();
-    await getBackgrounds();
+    await Promise.all([
+        getCharacters(),
+        getBackgrounds(),
+    ]);
     await initTokenizers();
     initBackgrounds();
     initAuthorsNote();
@@ -1220,12 +1229,72 @@ export function getEntitiesList({ doFilter = false, doSort = true } = {}) {
     return entities;
 }
 
-export async function getOneCharacter(avatarUrl) {
+/**
+ * Share requests only for the same card instance. A list refresh may replace
+ * an avatar with a different revision while a read is pending.
+ * @type {WeakMap<object, Promise<string|undefined>>}
+ */
+const characterJsonDataRequests = new WeakMap();
+
+/**
+ * Makes sure the raw character card JSON (`json_data`) is available on the
+ * character object. It is not sent with the regular character payload anymore
+ * because it duplicates the parsed card and can double the response size.
+ * @param {number|string} [characterId=this_chid] Character index or ID
+ * @returns {Promise<string|undefined>} Raw character JSON data
+ */
+export async function ensureCharacterJsonData(characterId = this_chid) {
+    const character = characters[characterId];
+    if (!character || !character.avatar) {
+        return undefined;
+    }
+
+    if (typeof character.json_data === 'string') {
+        return character.json_data;
+    }
+
+    const pending = characterJsonDataRequests.get(character);
+    if (pending) {
+        return pending;
+    }
+
+    const request = (async () => {
+        try {
+            const response = await fetch('/api/characters/get', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({
+                    avatar_url: character.avatar,
+                    include_json_data: true,
+                }),
+            });
+
+            if (!response.ok) {
+                throw new Error(`Failed to fetch character JSON data: ${response.statusText}`);
+            }
+
+            const data = await response.json();
+            if (typeof data.json_data !== 'string' || !data.json_data.trim()) {
+                throw new Error('Character response is missing raw card data');
+            }
+            character.json_data ??= data.json_data;
+            return character.json_data;
+        } finally {
+            characterJsonDataRequests.delete(character);
+        }
+    })();
+
+    characterJsonDataRequests.set(character, request);
+    return request;
+}
+
+export async function getOneCharacter(avatarUrl, { includeJsonData = false } = {}) {
     const response = await fetch('/api/characters/get', {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({
             avatar_url: avatarUrl,
+            include_json_data: includeJsonData,
         }),
     });
 
@@ -1298,9 +1367,9 @@ export async function getCharacters() {
         body: JSON.stringify({}),
     });
     if (response.ok) {
+        const getData = await response.json();
         const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;
         characters.splice(0, characters.length);
-        const getData = await response.json();
         for (let i = 0; i < getData.length; i++) {
             characters[i] = getData[i];
             characters[i].name = DOMPurify.sanitize(characters[i].name);
@@ -1584,6 +1653,7 @@ export function cancelDebouncedChatSave() {
  * @param {boolean} [options.clearData=false] Optionally clear the chat array's contents.
  */
 export async function clearChat({ clearData = false } = {}) {
+    chatLoadGeneration++;
     cancelDebouncedChatSave();
     cancelDebouncedMetadataSave();
     closeMessageEditor();
@@ -1598,8 +1668,8 @@ export async function clearChat({ clearData = false } = {}) {
         $('.zoomed_avatar[forChar]').remove();
     } else { console.debug('saw no avatars'); }
 
-    await saveItemizedPrompts(getCurrentChatId());
-    itemizedPrompts.length = 0;
+    await saveItemizedPrompts();
+    await loadItemizedPrompts(null);
 
     if (clearData) chat.length = 0;
 }
@@ -1823,10 +1893,14 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
         isSystem = false;
     }
 
-    // Prompt bias replacement should be applied on the raw message
-    const replacedPromptBias = power_user.user_prompt_bias && substituteParams(power_user.user_prompt_bias);
-    if (!power_user.show_user_prompt_bias && ch_name && !isUser && !isSystem && replacedPromptBias && mes.startsWith(replacedPromptBias)) {
-        mes = mes.slice(replacedPromptBias.length);
+    // Prompt bias replacement should be applied on the raw message. Substitute params only
+    // when the bias is actually going to be stripped: substituteParams is comparatively
+    // expensive and runs for every message render / stream frame.
+    if (!power_user.show_user_prompt_bias && power_user.user_prompt_bias && ch_name && !isUser && !isSystem) {
+        const replacedPromptBias = substituteParams(power_user.user_prompt_bias);
+        if (replacedPromptBias && mes.startsWith(replacedPromptBias)) {
+            mes = mes.slice(replacedPromptBias.length);
+        }
     }
 
     if (!isSystem) {
@@ -1848,9 +1922,23 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
         }
 
         const regexPlacement = getRegexPlacement();
-        const usableMessages = chat.map((x, index) => ({ message: x, index: index })).filter(x => !x.message.is_system);
-        const indexOf = usableMessages.findIndex(x => x.index === Number(messageId));
-        const depth = messageId >= 0 && indexOf !== -1 ? (usableMessages.length - indexOf - 1) : undefined;
+        // Compute the message depth (number of non-system messages after this one).
+        // Only the messages *after* the current one matter, so start at the next
+        // index: while streaming the last message this is O(1) instead of scanning
+        // the whole chat on every frame. Equivalent to the previous full-chat scan.
+        const numericMessageId = Number(messageId);
+        let depth;
+        // Preserve the previous semantics: a message that is itself flagged as a
+        // system message in the chat array yields no depth (the old scan skipped it).
+        if (numericMessageId >= 0 && numericMessageId < chat.length && !chat[numericMessageId].is_system) {
+            let messagesAfter = 0;
+            for (let index = numericMessageId + 1; index < chat.length; index++) {
+                if (!chat[index].is_system) {
+                    messagesAfter++;
+                }
+            }
+            depth = messagesAfter;
+        }
 
         mes = MessageFormatter.runStage(MessageFormatter.stage.BEFORE_REGEX, mes,
             { ch_name, isSystem, isUser, messageId, isReasoning },
@@ -2182,13 +2270,19 @@ export function ensureMessageMediaIsArray(mes) {
 }
 
 /**
+ * Precomputed set of valid MEDIA_DISPLAY values. Avoids allocating an array on
+ * every message render when validating the stored value.
+ */
+const MEDIA_DISPLAY_VALUES = new Set(Object.values(MEDIA_DISPLAY));
+
+/**
  * Gets the media display setting for a message.
  * @param {ChatMessage} mes Message object
  * @returns {MEDIA_DISPLAY} Media display setting
  */
 export function getMediaDisplay(mes) {
     const value = mes?.extra?.media_display || power_user.media_display || MEDIA_DISPLAY.LIST;
-    return Object.values(MEDIA_DISPLAY).includes(value) ? value : MEDIA_DISPLAY.LIST;
+    return MEDIA_DISPLAY_VALUES.has(value) ? value : MEDIA_DISPLAY.LIST;
 }
 
 /**
@@ -3563,6 +3657,7 @@ class StreamingProcessor {
         this.force_name2 = forceName2;
         this.isStopped = false;
         this.isFinished = false;
+        this.chatId = getCurrentChatId();
         this.generator = this.nullStreamingGeneration;
         this.abortController = new AbortController();
         this.firstMessageText = '...';
@@ -3640,7 +3735,21 @@ class StreamingProcessor {
         return messageId;
     }
 
+    // A token listener or another asynchronous step may switch chats or swipes.
+    // Never write the previous stream into a replacement at the same index.
+    checkTarget() {
+        if (getCurrentChatId() === this.chatId && (this.type === 'impersonate'
+            || (this.message && chat[this.messageId] === this.message && this.message.swipe_id === this.swipeId))) return true;
+        if (!this.isStopped) {
+            this.isStopped = true;
+            this.onStopStreaming();
+            this.markUIGenStopped();
+        }
+        return false;
+    }
+
     async onProgressStreaming(messageId, text, isFinal) {
+        if (!this.checkTarget()) return;
         const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
 
@@ -3678,6 +3787,7 @@ class StreamingProcessor {
         } else {
             const mesChanged = chat[messageId].mes !== processedText;
             await this.#checkDomElements(messageId);
+            if (!this.checkTarget()) return;
             this.#updateMessageBlockVisibility();
             const currentTime = new Date();
             chat[messageId].mes = processedText;
@@ -3690,11 +3800,13 @@ class StreamingProcessor {
 
             // Update reasoning
             await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
+            if (!this.checkTarget()) return;
             processedText = chat[messageId].mes;
 
             // Token count update.
             const tokenCountText = this.reasoningHandler.reasoning + processedText;
             const currentTokenCount = isFinal && power_user.message_token_count_enabled ? await getTokenCountAsync(tokenCountText, 0) : 0;
+            if (!this.checkTarget()) return;
             if (currentTokenCount) {
                 chat[messageId].extra.token_count = currentTokenCount;
                 if (this.messageTokenCounterDom instanceof HTMLElement) {
@@ -3702,14 +3814,9 @@ class StreamingProcessor {
                 }
             }
 
-            if ((this.type == 'swipe' || this.type === 'continue') && Array.isArray(chat[messageId].swipes)) {
-                chat[messageId].swipes[chat[messageId].swipe_id] = processedText;
-                chat[messageId].swipe_info[chat[messageId].swipe_id] = {
-                    'send_date': chat[messageId].send_date,
-                    'gen_started': chat[messageId].gen_started,
-                    'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
-                };
+            // saveReply initializes swipe metadata. Sync it once after reasoning and media.
+            if (isFinal && Array.isArray(this.message.swipes) && typeof this.swipeId === 'number') {
+                this.message.swipes[this.swipeId] = processedText;
             }
 
             const formattedText = messageFormatting(
@@ -3734,8 +3841,6 @@ class StreamingProcessor {
                 this.messageTimerDom.textContent = timePassed.timerValue;
                 this.messageTimerDom.title = timePassed.timerTitle;
             }
-
-            this.setFirstSwipe(messageId);
         }
 
         if (!scrollLock) {
@@ -3754,11 +3859,18 @@ class StreamingProcessor {
      */
     async finalizeIntermediaryMessage(messageId, text, { unlockUI = true }) {
         await this.onProgressStreaming(messageId, text, true);
+        if (!this.checkTarget()) return;
+        if (this.type === 'impersonate') {
+            if (unlockUI) this.markUIGenStopped();
+            await eventSource.emit(event_types.IMPERSONATE_READY, text);
+            return;
+        }
         const messageElement = chatElement.find(`.mes[mesid="${messageId}"]`);
         const message = chat[messageId];
         addCopyToCodeBlocks(messageElement);
 
         await this.reasoningHandler.finish(messageId);
+        if (!this.checkTarget()) return;
 
         if (Array.isArray(this.swipes) && this.swipes.length > 0) {
             const swipeInfoExtra = structuredClone(message.extra ?? {});
@@ -3777,11 +3889,11 @@ class StreamingProcessor {
             message.swipe_info.push(...swipeInfoArray);
         }
 
-        syncMesToSwipe(messageId);
         saveLogprobsForActiveMessage(this.messageLogprobs.filter(Boolean), this.continueMessage);
 
         if (Array.isArray(this.images) && this.images.length > 0) {
             await processImageAttachment(message, { imageUrls: this.images });
+            if (!this.checkTarget()) return;
             appendMediaToMessage(message, $(this.messageDom));
         }
 
@@ -3791,22 +3903,17 @@ class StreamingProcessor {
             message.extra.reasoning_signature = this.reasoningSignature;
         }
 
-        if (unlockUI) {
-            this.markUIGenStopped();
-        }
-
-        if (this.type !== 'impersonate') {
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
-        } else {
-            await eventSource.emit(event_types.IMPERSONATE_READY, text);
-        }
-
+        syncMesToSwipe(messageId);
+        if (unlockUI) this.markUIGenStopped();
+        await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
+        if (chat[messageId] !== message) return;
+        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
         updateSwipeCounter(messageId, { message, messageElement });
     }
 
     async onFinishStreaming(messageId, text) {
         await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: true });
+        if (this.isStopped || getCurrentChatId() !== this.chatId || (this.message && chat[messageId] !== this.message)) return;
 
         const isAborted = this.abortController.signal.aborted;
         if (!isAborted && power_user.auto_swipe && generatedTextFiltered(text)) {
@@ -3817,34 +3924,28 @@ class StreamingProcessor {
         playMessageSound();
     }
 
-    onErrorStreaming() {
+    async onErrorStreaming() {
+        if (!this.checkTarget()) return;
         this.abortController.abort();
         this.isStopped = true;
-
-        this.markUIGenStopped();
-
-        const noEmitTypes = ['swipe', 'impersonate', 'continue'];
-        if (!noEmitTypes.includes(this.type)) {
-            eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+        this.toolCalls = [];
+        try {
+            // The latest received text may still be waiting for the next FPS tick.
+            if (this.result) await this.onProgressStreaming(this.messageId, this.continueMessage + this.result, true);
+        } catch (error) {
+            console.error('Could not render partial stream', error);
+        } finally {
+            if (this.type !== 'impersonate' && this.checkTarget()) syncMesToSwipe(this.messageId);
+            this.markUIGenStopped();
         }
-    }
-
-    setFirstSwipe(messageId) {
-        if (this.type !== 'swipe' && this.type !== 'impersonate') {
-            if (Array.isArray(chat[messageId].swipes) && chat[messageId].swipes.length === 1 && chat[messageId].swipe_id === 0) {
-                chat[messageId].swipes[0] = chat[messageId].mes;
-                chat[messageId].swipe_info[0] = {
-                    'send_date': chat[messageId].send_date,
-                    'gen_started': chat[messageId].gen_started,
-                    'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
-                };
-            }
+        if (this.checkTarget() && !['swipe', 'impersonate', 'continue'].includes(this.type)) {
+            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
+            if (this.checkTarget()) await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
         }
     }
 
     onStopStreaming() {
+        this.toolCalls = [];
         this.abortController.abort();
         this.isFinished = true;
     }
@@ -3857,8 +3958,17 @@ class StreamingProcessor {
     }
 
     async generate() {
+        if (getCurrentChatId() !== this.chatId) {
+            this.checkTarget();
+            return this.result;
+        }
         if (this.messageId == -1) {
             this.messageId = await this.onStartStreaming(this.firstMessageText);
+        }
+        this.message = chat[this.messageId];
+        this.swipeId = this.message?.swipe_id;
+        if (!this.checkTarget()) return this.result;
+        if (this.messageDom) {
             await delay(1); // delay for message to be rendered
             scrollLock = false;
         }
@@ -3878,7 +3988,7 @@ class StreamingProcessor {
                 if (!this.timeToFirstToken) {
                     this.timeToFirstToken = now - this.createdAt.getTime();
                 }
-                if (this.isStopped || this.abortController.signal.aborted) {
+                if (!this.checkTarget() || this.isStopped || this.abortController.signal.aborted) {
                     return this.result;
                 }
 
@@ -3893,6 +4003,7 @@ class StreamingProcessor {
                 this.images = state?.images ?? [];
                 this.reasoningSignature = state?.signature ?? null;
                 await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, text);
+                if (!this.checkTarget() || this.abortController.signal.aborted) return this.result;
                 await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
             }
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
@@ -3901,7 +4012,7 @@ class StreamingProcessor {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 console.error(err);
-                this.onErrorStreaming();
+                await this.onErrorStreaming();
             }
             return this.result;
         }
@@ -4619,8 +4730,6 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     setFloatingPrompt();
 
     // Add WI to prompt (and also inject WI to AN value via hijack)
-    // Make quiet prompt available for WIAN
-    setExtensionPrompt(inject_ids.QUIET_PROMPT, quiet_prompt || '', extension_prompt_types.IN_PROMPT, 0, true);
     const chatForWI = coreChat.map(x => world_info_include_names ? `${x.name}: ${x.mes}` : x.mes).reverse();
     /** @type {import('./scripts/world-info.js').WIGlobalScanData} */
     const globalScanData = {
@@ -4632,8 +4741,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         creatorNotes: creatorNotes,
         trigger: GENERATION_TYPE_TRIGGERS.includes(type) ? type : 'normal',
     };
-    const { worldInfoString, worldInfoBefore, worldInfoAfter, worldInfoExamples, worldInfoDepth, outletEntries } = await getWorldInfoPrompt(chatForWI, this_max_context, dryRun, globalScanData);
-    setExtensionPrompt(inject_ids.QUIET_PROMPT, '', extension_prompt_types.IN_PROMPT, 0, true);
+    const { worldInfoString, worldInfoBefore, worldInfoAfter, worldInfoExamples, worldInfoDepth, outletEntries } = await scanWorldInfo(quiet_prompt, chatForWI, this_max_context, dryRun, globalScanData);
 
     // Add message example WI
     for (const example of worldInfoExamples) {
@@ -5379,21 +5487,29 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         } else {
             itemizedPrompts.push(additionalPromptStuff);
         }
+        markItemizedPromptsDirty();
 
         console.debug(`pushed prompt bits to itemizedPrompts array. Length is now: ${itemizedPrompts.length}`);
 
         if (isStreamingEnabled() && type !== 'quiet') {
             continue_mag = promptReasoning.removePrefix(continue_mag);
-            streamingProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
+            const processor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
+            streamingProcessor = processor;
             if (isContinue) {
                 // Save reply does add cycle text to the prompt, so it's not needed here
                 streamingProcessor.firstMessageText = '';
             }
 
-            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
+            processor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
+            if (streamingProcessor !== processor) return;
 
             hideSwipeButtons();
-            let getMessage = await streamingProcessor.generate();
+            let getMessage = await processor.generate();
+            if (streamingProcessor !== processor) return;
+            if (processor.isStopped || !processor.checkTarget()) {
+                streamingProcessor = null;
+                return;
+            }
             let messageChunk = cleanUpMessage({
                 getMessage: getMessage,
                 isImpersonate: isImpersonate,
@@ -5437,9 +5553,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             }
 
             if (isStreamFinished) {
-                await streamingProcessor.onFinishStreaming(streamingProcessor.messageId, getMessage);
-                streamingProcessor = null;
-                triggerAutoContinue(messageChunk, isImpersonate);
+                await processor.onFinishStreaming(processor.messageId, getMessage);
+                if (streamingProcessor === processor) streamingProcessor = null;
+                if (!processor.abortController.signal.aborted && getCurrentChatId() === processor.chatId) triggerAutoContinue(messageChunk, isImpersonate);
                 return Object.defineProperties(new String(getMessage), {
                     'messageChunk': { value: messageChunk },
                     'fromStream': { value: true },
@@ -5600,6 +5716,20 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     }
 }
 //MARK: Generate() ends
+
+// Keep the quiet prompt available only during its own world info scan.
+async function scanWorldInfo(quietPrompt, messages, maxContext, dryRun, scanData) {
+    const key = inject_ids.QUIET_PROMPT;
+    setExtensionPrompt(key, quietPrompt || '', extension_prompt_types.IN_PROMPT, 0, true);
+    const prompt = extension_prompts[key];
+    try {
+        return await getWorldInfoPrompt(messages, maxContext, dryRun, scanData);
+    } finally {
+        if (extension_prompts[key] === prompt) {
+            setExtensionPrompt(key, '', extension_prompt_types.IN_PROMPT, 0, true);
+        }
+    }
+}
 
 /**
  * Stops the generation and any streaming if it is currently running.
@@ -7631,9 +7761,18 @@ export async function unshallowCharacter(characterId) {
     await getOneCharacter(avatar);
 }
 
+let chatLoadGeneration = 0;
+
 export async function getChat() {
+    const generation = ++chatLoadGeneration;
+    const avatar = characters[this_chid]?.avatar;
+    let fileName;
+    const isCurrent = () => generation === chatLoadGeneration && !selected_group
+        && characters[this_chid]?.avatar === avatar && (fileName === undefined || characters[this_chid]?.chat === fileName);
     try {
         await unshallowCharacter(this_chid);
+        if (!isCurrent()) return;
+        fileName = characters[this_chid].chat;
 
         const response = await fetch('/api/chats/get', {
             method: 'POST',
@@ -7651,7 +7790,9 @@ export async function getChat() {
         }
 
         const data = await response.json();
-        if (Array.isArray(data) && data.length > 0) {
+        if (!isCurrent()) return;
+        if (!Array.isArray(data)) throw new Error('Invalid chat response');
+        if (data.length > 0) {
             /** @type {ChatHeader} */
             const chatHeader = data.shift();
             chat_metadata = chatHeader?.chat_metadata ?? {};
@@ -7665,7 +7806,8 @@ export async function getChat() {
         if (!chat_metadata.integrity) {
             chat_metadata.integrity = uuidv4();
         }
-        await getChatResult();
+        await getChatResult(isCurrent);
+        if (!isCurrent()) return;
         eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
 
         // Focus on the textarea if not already focused on a visible text input
@@ -7676,12 +7818,13 @@ export async function getChat() {
             $('#send_textarea').trigger('click').trigger('focus');
         });
     } catch (error) {
-        await getChatResult();
-        console.log(error);
+        if (!isCurrent()) return;
+        console.error(error);
+        toastr.error(t`Chat could not be loaded`);
     }
 }
 
-async function getChatResult() {
+async function getChatResult(isCurrent) {
     name2 = characters[this_chid].name;
     let freshChat = false;
     if (chat.length === 0) {
@@ -7693,14 +7836,18 @@ async function getChatResult() {
         // Make sure the chat appears on the server
         await saveChatConditional();
     }
+    if (!isCurrent()) return;
     await loadItemizedPrompts(getCurrentChatId());
+    if (!isCurrent()) return;
     await printMessages();
+    if (!isCurrent()) return;
     select_selected_character(this_chid);
 
     await eventSource.emit(event_types.CHAT_CHANGED, (getCurrentChatId()));
+    if (!isCurrent()) return;
     if (freshChat) await eventSource.emit(event_types.CHAT_CREATED);
 
-    if (chat.length === 1) {
+    if (isCurrent() && chat.length === 1) {
         const chat_id = (chat.length - 1);
         await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, 'first_message');
         await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, 'first_message');
@@ -8810,7 +8957,19 @@ export function select_selected_character(chid, { switchMenu = true } = {}) {
     $('#avatar_url_pole').val(characters[chid].avatar);
     $('#chat_import_avatar_url').val(characters[chid].avatar);
     $('#chat_import_character_name').val(characters[chid].name);
-    $('#character_json_data').val(characters[chid].json_data);
+    $('#character_json_data').val(characters[chid].json_data ?? '');
+
+    // `json_data` is not part of the regular character payload, so fetch it in
+    // the background when the editor opens. `createOrEditCharacter` waits for
+    // the same request before submitting, which prevents data loss on save.
+    const editedCharacter = characters[chid];
+    ensureCharacterJsonData(chid)
+        .then(jsonData => {
+            if (typeof jsonData === 'string' && characters[this_chid] === editedCharacter && $('#form_create').attr('actiontype') === 'editcharacter') {
+                $('#character_json_data').val(jsonData);
+            }
+        })
+        .catch(error => console.error('Failed to load character JSON data', error));
 
     updateFavButtonState(characters[chid].fav || characters[chid].fav == 'true');
 
@@ -9430,7 +9589,7 @@ export async function saveChatConditional() {
 
         // Save token and prompts cache to IndexedDB storage
         saveTokenCache();
-        saveItemizedPrompts(getCurrentChatId());
+        saveItemizedPrompts();
     } catch (error) {
         console.error('Error saving chat', error);
     } finally {
@@ -9751,6 +9910,25 @@ export async function createOrEditCharacter(e) {
         return;
     }
 
+    // The character editor submits the raw card JSON back to the server. Make
+    // sure it is loaded before building the form data, otherwise unknown fields
+    // (embedded lorebook, extensions, etc.) would be lost on save.
+    const action = $('#form_create').attr('actiontype');
+    const editedCharacter = action === 'editcharacter' ? characters[this_chid] : null;
+    if (action === 'editcharacter') {
+        try {
+            const jsonData = await ensureCharacterJsonData(this_chid);
+            if (!jsonData) throw new Error('Missing character JSON data');
+            if (characters[this_chid] !== editedCharacter || $('#form_create').attr('actiontype') !== action
+                || $('#avatar_url_pole').val() !== editedCharacter.avatar) return;
+            $('#character_json_data').val(editedCharacter.json_data);
+        } catch (error) {
+            console.error('Failed to load character JSON data before saving', error);
+            toastr.error(t`The character could not be saved because its raw data failed to load. Please try again.`, t`Error`);
+            return;
+        }
+    }
+
     $('#rm_info_avatar').html('');
     const formData = new FormData(/** @type {HTMLFormElement} */($('#form_create').get(0)));
     formData.set('fav', String(fav_ch_checked));
@@ -9764,7 +9942,8 @@ export async function createOrEditCharacter(e) {
 
     const headers = getRequestHeaders({ omitContentType: true });
 
-    if ($('#form_create').attr('actiontype') == 'createcharacter') {
+    if ($('#form_create').attr('actiontype') !== action || (editedCharacter && editedCharacter !== characters[this_chid])) return;
+    if (action === 'createcharacter') {
         if (String($('#character_name_pole').val()).length === 0) {
             toastr.error(t`Name is required`);
             return;
@@ -9892,7 +10071,8 @@ export async function createOrEditCharacter(e) {
             }
 
             await getOneCharacter(formData.get('avatar_url'));
-            favsToHotswap(); // Update fav state
+            if (characters[this_chid]?.avatar !== formData.get('avatar_url') || $('#form_create').attr('actiontype') !== action) return;
+            favsToHotswap();
 
             $('#add_avatar_button').replaceWith(
                 $('#add_avatar_button').val('').clone(true),
