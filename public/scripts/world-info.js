@@ -552,7 +552,9 @@ class WorldInfoTimedEffects {
         this.#chat = chat;
         this.#entries = entries;
         this.#isDryRun = isDryRun;
-        this.#ensureChatMetadata();
+        // A preview only evaluates delay. Creating or pruning the live
+        // sticky/cooldown maps here would dirty an in-flight input save.
+        if (!isDryRun) this.#ensureChatMetadata();
     }
 
     /**

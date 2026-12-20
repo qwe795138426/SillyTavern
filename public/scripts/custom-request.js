@@ -1,10 +1,10 @@
 import { getPresetManager } from './preset-manager.js';
-import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequestHeaders, name1, name2 } from '../script.js';
+import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequestHeaders, fetchGeneration, name1, name2 } from '../script.js';
 import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
 import { extractReasoningFromData } from './reasoning.js';
 import { formatInstructModeChat, formatInstructModePrompt, getInstructStoppingSequences } from './instruct-mode.js';
 import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
-import EventSourceStream from './sse-stream.js';
+import { readEventSource } from './sse-stream.js';
 
 // #region Type Definitions
 /**
@@ -117,7 +117,7 @@ export class TextCompletionService {
      */
     static async sendRequest(data, extractData = true, signal = null) {
         if (!data.stream) {
-            const response = await fetch(getGenerateUrl(this.TYPE), {
+            const response = await fetchGeneration(getGenerateUrl(this.TYPE), {
                 method: 'POST',
                 headers: getRequestHeaders(),
                 cache: 'no-cache',
@@ -144,7 +144,7 @@ export class TextCompletionService {
             };
         }
 
-        const response = await fetch('/api/backends/text-completions/generate', {
+        const response = await fetchGeneration('/api/backends/text-completions/generate', {
             method: 'POST',
             headers: getRequestHeaders(),
             cache: 'no-cache',
@@ -159,21 +159,15 @@ export class TextCompletionService {
             throw new Error(`Got response status ${response.status}`);
         }
 
-        const eventStream = new EventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
+        const protocol = data.api_type;
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const state = { reasoning: '' };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                if (value.data === '[DONE]') return;
+            for await (const rawData of readEventSource(response.body, protocol, false)) {
+                tryParseStreamingError(response, rawData, { quiet: true });
 
-                tryParseStreamingError(response, value.data, { quiet: true });
-
-                let data = JSON.parse(value.data);
+                const data = JSON.parse(rawData);
 
                 if (data?.choices?.[0]?.index > 0) {
                     const swipeIndex = data.choices[0].index - 1;
@@ -460,7 +454,7 @@ export class ChatCompletionService {
      * @throws {Error}
      */
     static async sendRequest(data, extractData = true, signal = null) {
-        const response = await fetch('/api/backends/chat-completions/generate', {
+        const response = await fetchGeneration('/api/backends/chat-completions/generate', {
             method: 'POST',
             headers: getRequestHeaders(),
             cache: 'no-cache',
@@ -500,18 +494,12 @@ export class ChatCompletionService {
             throw new Error(`Got response status ${response.status}`);
         }
 
-        const eventStream = new EventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
+        const protocol = data.chat_completion_source;
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                const rawData = value.data;
-                if (rawData === '[DONE]') return;
+            for await (const rawData of readEventSource(response.body, protocol, false)) {
                 tryParseStreamingError(response, rawData, { quiet: true });
                 const parsed = JSON.parse(rawData);
 

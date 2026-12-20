@@ -39,6 +39,36 @@ export let modules = [];
  */
 const activeExtensions = new Set();
 
+/** @type {ReturnType<typeof import('./extension-services.js').createExtensionServices> | undefined} */
+let serviceHost;
+import { pageBus } from './util/runtime-bus.js';
+let serviceSwitch = 0;
+let removeServiceCenter;
+
+/** Page-only experiment. Opt in before extension activation, never via persisted settings. */
+export async function setExtensionServicesEnabled(enabled) {
+    const request = ++serviceSwitch;
+    if (enabled !== true) {
+        const previous = serviceHost;
+        serviceHost = undefined;
+        removeServiceCenter?.();
+        removeServiceCenter = undefined;
+        previous?.close();
+        return;
+    }
+    const { createExtensionServices, mountServiceCenter } = await import('./extension-services.js');
+    if (request === serviceSwitch && !serviceHost) {
+        const host = createExtensionServices(name => activeExtensions.has(name) && !extension_settings.disabledExtensions.includes(name), pageBus.api);
+        removeServiceCenter = mountServiceCenter(host);
+        serviceHost = host;
+    }
+}
+
+/** Registration starts in the existing manifest activate hook, after admission. */
+export function getExtensionServices() {
+    return serviceHost?.api;
+}
+
 /**
  * Errors that occurred while loading extensions.
  * @type {Set<string>}
@@ -473,6 +503,7 @@ async function callExtensionHook(name, hookName) {
 export async function enableExtension(name, reload = true) {
     await callExtensionHook(name, 'enable');
     extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(x => x !== name);
+    serviceHost?.enable(name);
     stateChanged = true;
     await saveSettings();
     if (reload) {
@@ -488,6 +519,7 @@ export async function enableExtension(name, reload = true) {
  * @param {boolean} [reload=true] If true, reload the page after disabling the extension
  */
 export async function disableExtension(name, reload = true) {
+    serviceHost?.disable(name);
     await callExtensionHook(name, 'disable');
     extension_settings.disabledExtensions.push(name);
     stateChanged = true;
@@ -1561,6 +1593,7 @@ async function moveExtension(extensionName, source, destination) {
 export async function deleteExtension(extensionName, shouldClean = false) {
     const fullExtensionName = extensionName.startsWith('third-party') ? extensionName : `third-party${extensionName}`;
 
+    serviceHost?.unload(extensionName.startsWith('third-party/') ? extensionName : `third-party/${extensionName.replace(/^\//, '')}`);
     if (shouldClean) {
         await callExtensionHook(fullExtensionName, 'clean');
     }
@@ -2019,9 +2052,10 @@ async function autoUpdateExtensions(forceAll) {
  * @param {any[]} chat Chat array
  * @param {number} contextSize Context size
  * @param {string} type Generation type
+ * @param {Function} [attachWebSearch] Per-generation attachment capability
  * @returns {Promise<boolean>} True if generation should be aborted
  */
-export async function runGenerationInterceptors(chat, contextSize, type) {
+export async function runGenerationInterceptors(chat, contextSize, type, attachWebSearch = undefined) {
     let aborted = false;
     let exitImmediately = false;
 
@@ -2030,12 +2064,33 @@ export async function runGenerationInterceptors(chat, contextSize, type) {
         exitImmediately = immediately;
     };
 
-    for (const manifest of Object.values(manifests).filter(x => x.generate_interceptor).sort((a, b) => sortManifestsByOrder(a, b))) {
+    for (const [name, manifest] of Object.entries(manifests).filter(([, x]) => x.generate_interceptor).sort((a, b) => sortManifestsByOrder(a[1], b[1]))) {
         const interceptorKey = manifest.generate_interceptor;
-        if (typeof globalThis[interceptorKey] === 'function') {
+        const interceptor = globalThis[interceptorKey];
+        if (typeof interceptor === 'function') {
             try {
-                await globalThis[interceptorKey](chat, contextSize, abort, type);
+                if (attachWebSearch && interceptorKey === 'WebSearch_Intercept') {
+                    // Reuse only the already activated ES module. A matching global
+                    // name, display name or copied manifest is not authorization.
+                    const active = () => name === 'third-party/Extension-WebSearch' && manifest.js === 'index.js'
+                        && activeExtensions.has(name) && !extension_settings.disabledExtensions.includes(name);
+                    if (!active()) continue;
+                    const module = await import('./extensions/third-party/Extension-WebSearch/index.js');
+                    if (!active() || interceptor !== module.onWebSearchPrompt || interceptor !== globalThis[interceptorKey]) return true;
+                    let open = true;
+                    try {
+                        await interceptor(chat, contextSize, abort, type, (...args) => {
+                            if (!open || aborted || !active() || interceptor !== globalThis[interceptorKey]) throw new Error('WebSearch changed');
+                            return attachWebSearch(...args);
+                        });
+                    } finally {
+                        open = false;
+                    }
+                } else {
+                    await interceptor.call(globalThis, chat, contextSize, abort, type);
+                }
             } catch (e) {
+                if (attachWebSearch && interceptorKey === 'WebSearch_Intercept') abort(true);
                 console.error(`Failed running interceptor for ${manifest.display_name}`, e);
             }
         }

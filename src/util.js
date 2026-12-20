@@ -2,7 +2,6 @@ import path from 'node:path';
 import fs from 'node:fs';
 import http2 from 'node:http2';
 import process from 'node:process';
-import { Readable } from 'node:stream';
 import { createRequire } from 'node:module';
 import { Buffer } from 'node:buffer';
 import { promises as dnsPromise } from 'node:dns';
@@ -15,7 +14,7 @@ import { sync as commandExistsSync } from 'command-exists';
 import _ from 'lodash';
 import yauzl from 'yauzl';
 import mime from 'mime-types';
-import { default as simpleGit } from 'simple-git';
+import { simpleGit } from 'simple-git';
 import chalk from 'chalk';
 import bytes from 'bytes';
 import { LOG_LEVELS, CHAT_COMPLETION_SOURCES, MEDIA_REQUEST_TYPE } from './constants.js';
@@ -833,18 +832,33 @@ export async function forwardFetchResponse(from, to) {
     }
 
     if (from.body && to.socket) {
-        from.body.pipe(to);
-
-        to.socket.on('close', function () {
-            if (from.body instanceof Readable) from.body.destroy(); // Close the remote stream
-
-            to.end(); // End the Express response
-        });
-
-        from.body.on('end', function () {
-            console.info('Streaming request finished');
-            to.end();
-        });
+        if (from.headers?.get('content-type')?.startsWith('text/event-stream')) {
+            to.setHeader?.('Content-Type', 'text/event-stream; charset=utf-8');
+            to.setHeader?.('Cache-Control', 'no-store, no-transform');
+            to.setHeader?.('X-Accel-Buffering', 'no');
+        }
+        const body = from.body;
+        const socket = to.socket;
+        const onDisconnect = () => {
+            cleanup();
+            if (!body.destroyed) body.destroy();
+            if (!to.destroyed) to.destroy();
+        };
+        const cleanup = () => {
+            socket.off('close', onDisconnect);
+            to.off('close', onDisconnect);
+            body.off('close', onDisconnect);
+            body.off('end', cleanup);
+        };
+        body.once('error', error => to.destroy(error));
+        // A provider may close without end or error. Never turn a truncated
+        // stream into a successful reply, or retain it on a keep-alive socket.
+        body.once('close', onDisconnect);
+        body.once('end', cleanup);
+        socket.once('close', onDisconnect);
+        to.once('close', onDisconnect);
+        if (to.destroyed || body.destroyed) return onDisconnect();
+        body.pipe(to);
     } else {
         to.end();
     }

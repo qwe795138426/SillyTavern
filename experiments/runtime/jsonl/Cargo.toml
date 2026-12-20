@@ -1,0 +1,16 @@
+[package]
+name = "range_probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "kernel.rs"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+serde_json = { version = "=1.0.150", features = ["preserve_order", "float_roundtrip"] }
+
+[profile.release]
+panic = "abort"
+strip = true

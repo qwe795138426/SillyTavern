@@ -3,6 +3,7 @@ import {
     addOneMessage,
     appendMediaToMessage,
     callPopup,
+    captureChatSession,
     characters,
     chat,
     chat_metadata,
@@ -72,6 +73,7 @@ import {
 import {
     extension_settings,
     getExtensionManifest,
+    getExtensionServices,
     ModuleWorkerWrapper,
     openThirdPartyExtensionMenu,
     renderExtensionTemplate,
@@ -101,6 +103,7 @@ import { tag_map, tags, importTags } from './tags.js';
 import { getTextGenServer, textgenerationwebui_settings } from './textgen-settings.js';
 import { tokenizers, getTextTokens, getTokenCount, getTokenCountAsync, getTokenizerModel } from './tokenizers.js';
 import { ToolManager } from './tool-calling.js';
+import { getCurrentUserHandle } from './user.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { timestampToMoment, uuidv4, importFromExternalUrl } from './utils.js';
 import { addGlobalVariable, addLocalVariable, decrementGlobalVariable, decrementLocalVariable, deleteGlobalVariable, deleteLocalVariable, existsGlobalVariable, existsLocalVariable, getGlobalVariable, getLocalVariable, incrementGlobalVariable, incrementLocalVariable, setGlobalVariable, setLocalVariable } from './variables.js';
@@ -111,10 +114,34 @@ import { updateReasoningUI, parseReasoningFromString, getReasoningTemplateByName
 import { IGNORE_SYMBOL } from './constants.js';
 import { macros } from './macros/macro-system.js';
 import { MessageFormatter } from './message-formatter.js';
+import { registerBackgroundEffect, schedulePluginEffects } from './background-generation.js';
+
+import { pageBus } from './util/runtime-bus.js';
+
+pageBus.expose('st.server', 1, {
+    async tasks({ page = 0 } = {}, { signal }) {
+        if (!Number.isSafeInteger(page) || page < 0) throw new Error('Invalid page');
+        const result = await fetch('/api/background-generation/tasks', {
+            method: 'POST', headers: getRequestHeaders(), signal, cache: 'no-store',
+            body: JSON.stringify({ action: 'list', page }),
+        });
+        if (!result.ok) throw new Error('Task list unavailable');
+        return result.json();
+    },
+    async health(_, { signal }) {
+        const result = await fetch('/api/ping?extend=1', { method: 'POST', headers: getRequestHeaders(), signal, cache: 'no-store' });
+        if (!result.ok) throw new Error('Unavailable');
+        return { state: result.headers.get('X-ST-Generation-State'), negotiated: result.headers.has('X-ST-Generation-Protocol') };
+    },
+});
 
 export function getContext() {
+    const services = getExtensionServices();
     return {
+        bus: pageBus.api,
+        ...(services && { services }),
         accountStorage,
+        getCurrentUserHandle,
         chat,
         characters,
         groups,
@@ -125,6 +152,8 @@ export function getContext() {
         chatId: selected_group
             ? groups.find(x => x.id == selected_group)?.chat_id
             : (characters[this_chid]?.chat),
+        registerBackgroundEffect,
+        schedulePluginEffects,
         getCurrentChatId,
         getRequestHeaders,
         reloadCurrentChat,
@@ -153,6 +182,7 @@ export function getContext() {
         setExtensionPrompt,
         updateChatMetadata,
         saveChat: saveChatConditional,
+        captureChatSession,
         openCharacterChat,
         openGroupChat,
         saveMetadata,

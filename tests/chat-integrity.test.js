@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, afterEach, describe, test, expect } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
+import { chatFileVersion } from '../src/background-generation.js';
 import path from 'node:path';
 
 // chats.js reads these config values at module load. Environment variables take
@@ -62,7 +63,7 @@ describe('trySaveChat integrity check', () => {
     });
 
     function save(chatData, { force = false } = {}) {
-        return chats.trySaveChat(chatData, chatFile, force, 'default-user', 'Char', backupDir);
+        return chats.trySaveChat(chatData, chatFile, force, 'default-user', 'Char', backupDir, undefined, { version: chatFileVersion(chatFile) ?? 'new' });
     }
 
     test('writes a new file when none exists', async () => {

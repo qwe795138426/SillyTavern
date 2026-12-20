@@ -1,0 +1,83 @@
+// One monotonic clock per page. Subscribers own their requests and choose
+// their next deadline after completion; never share status and list results.
+const subscribers = new Set();
+let listeners, wakeTimer, deadline;
+let suspended = false;
+let visible;
+
+function arm() {
+    let next = Infinity;
+    for (const item of subscribers) next = Math.min(next, item.at);
+    if (next === deadline) return;
+    clearTimeout(wakeTimer);
+    deadline = next;
+    if (next !== Infinity) wakeTimer = setTimeout(wake, Math.ceil(next - performance.now()));
+}
+
+function wake() {
+    deadline = undefined;
+    const now = performance.now();
+    for (const item of subscribers) {
+        if (item.at > now) continue;
+        item.at = Infinity;
+        if (visible && !document.hidden) item.run();
+    }
+    arm();
+}
+
+function visibility() {
+    const active = !suspended && !document.hidden;
+    if (visible === active) return;
+    visible = active;
+    for (const item of subscribers) {
+        item.at = Infinity;
+        if (visible) item.resume();
+        else item.pause();
+    }
+    arm();
+}
+
+function listen() {
+    listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    suspended = false;
+    visible = !document.hidden;
+    document.addEventListener('visibilitychange', visibility, options);
+    window.addEventListener('pagehide', () => {
+        suspended = true;
+        visibility();
+        for (const item of subscribers) item.pageHide?.();
+    }, options);
+    window.addEventListener('pageshow', event => {
+        if (!event.persisted) return;
+        suspended = false;
+        for (const item of subscribers) item.pageShow?.();
+        visibility();
+    }, options);
+}
+
+export function subscribeBackgroundPolling({ pause, resume, pageHide = undefined, pageShow = undefined }) {
+    if (!subscribers.size) listen();
+    const item = { at: Infinity, run: resume, pause, resume, pageHide, pageShow };
+    subscribers.add(item);
+    return {
+        get active() { return subscribers.has(item) && visible && !document.hidden; },
+        schedule(run, delay) {
+            if (!this.active) return;
+            item.run = run;
+            item.at = performance.now() + delay;
+            arm();
+        },
+        cancel() {
+            item.at = Infinity;
+            item.run = resume;
+            arm();
+        },
+        dispose() {
+            if (!subscribers.delete(item)) return;
+            if (!subscribers.size) listeners.abort();
+            arm();
+            pause();
+        },
+    };
+}

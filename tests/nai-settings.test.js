@@ -19,6 +19,7 @@ jest.unstable_mockModule('../public/script.js', () => ({
     event_types: {},
     eventSource: { emit: jest.fn() },
     getRequestHeaders: jest.fn(),
+    fetchGeneration: jest.fn(),
     getStoppingStrings: jest.fn(),
     resultCheckStatus: jest.fn(),
     saveSettingsDebounced: jest.fn(),

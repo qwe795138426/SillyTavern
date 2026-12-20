@@ -20,11 +20,8 @@ import { isFalseBoolean, convertValueType, isTrueBoolean } from './utils.js';
 const MAX_LOOPS = 100;
 
 export function getLocalVariable(name, args = {}) {
-    if (!chat_metadata.variables) {
-        chat_metadata.variables = {};
-    }
-
-    let localVariable = chat_metadata?.variables[args.key ?? name];
+    // Prompt macros may read a missing variable while a chat save is in flight.
+    let localVariable = chat_metadata.variables?.[args.key ?? name];
     if (args.index !== undefined) {
         try {
             localVariable = JSON.parse(localVariable);
@@ -266,14 +263,12 @@ async function listVariablesCallback(args) {
 
     // Now the actual new return type handling
     const scope = String(args?.scope || '').toLowerCase().trim() || 'all';
-    if (!chat_metadata.variables) {
-        chat_metadata.variables = {};
-    }
+    const locals = Object.entries(chat_metadata.variables ?? {});
 
     const includeLocalVariables = scope === 'all' || scope === 'local';
     const includeGlobalVariables = scope === 'all' || scope === 'global';
 
-    const localVariables = includeLocalVariables ? Object.entries(chat_metadata.variables).map(([name, value]) => `${name}: ${value}`) : [];
+    const localVariables = includeLocalVariables ? locals.map(([name, value]) => `${name}: ${value}`) : [];
     const globalVariables = includeGlobalVariables ? Object.entries(extension_settings.variables.global).map(([name, value]) => `${name}: ${value}`) : [];
 
     const buildTextValue = (_) => {
@@ -289,7 +284,7 @@ async function listVariablesCallback(args) {
     };
 
     const jsonVariables = [
-        ...Object.entries(chat_metadata.variables).map(x => ({ key: x[0], value: x[1], scope: 'local' })),
+        ...locals.map(x => ({ key: x[0], value: x[1], scope: 'local' })),
         ...Object.entries(extension_settings.variables.global).map(x => ({ key: x[0], value: x[1], scope: 'global' })),
     ];
 
@@ -899,7 +894,65 @@ function closureDeserializeCallback(args, value) {
     return closure;
 }
 
+/**
+ * Argument objects and their lists are mutable. Create fresh ones for each command.
+ * @param {'local'|'global'} scope Autocomplete source
+ */
+function createVariableArguments(scope) {
+    const key = (isRequired = true) => SlashCommandNamedArgument.fromProps({
+        name: 'key',
+        description: 'variable name',
+        typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
+        isRequired,
+        enumProvider: commonEnumProviders.variables(scope),
+    });
+    const index = () => new SlashCommandNamedArgument('index', 'list index', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], false);
+
+    return {
+        key,
+        set: () => ({
+            namedArgumentList: [
+                key(), index(),
+                SlashCommandNamedArgument.fromProps({
+                    name: 'as',
+                    description: 'change the type of the value when used with index',
+                    forceEnum: true,
+                    enumProvider: commonEnumProviders.types,
+                    defaultValue: 'string',
+                }),
+            ],
+            unnamedArgumentList: [
+                new SlashCommandArgument('value', [ARGUMENT_TYPE.STRING, ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.BOOLEAN, ARGUMENT_TYPE.LIST, ARGUMENT_TYPE.DICTIONARY], true),
+            ],
+        }),
+        get: () => ({
+            namedArgumentList: [key(false), index()],
+            unnamedArgumentList: [
+                SlashCommandArgument.fromProps({
+                    description: 'key',
+                    typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
+                    enumProvider: commonEnumProviders.variables(scope),
+                }),
+            ],
+        }),
+        add: () => ({
+            namedArgumentList: [key()],
+            unnamedArgumentList: [
+                new SlashCommandArgument('value to add to the variable', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], true),
+            ],
+        }),
+        flush: () => SlashCommandNamedArgument.fromProps({
+            name: 'key',
+            description: 'variable name or closure that returns a variable name',
+            typeList: [ARGUMENT_TYPE.VARIABLE_NAME, ARGUMENT_TYPE.CLOSURE],
+            enumProvider: commonEnumProviders.variables(scope),
+        }),
+    };
+}
+
 export function registerVariableCommands() {
+    const localArgs = createVariableArguments('local');
+    const globalArgs = createVariableArguments('global');
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'listvar',
         callback: listVariablesCallback,
@@ -935,32 +988,7 @@ export function registerVariableCommands() {
         callback: (args, value) => String(setLocalVariable(args.key || args.name, value, args)),
         aliases: ['setchatvar'],
         returns: 'the set variable value',
-        namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('local'),
-                forceEnum: false,
-            }),
-            new SlashCommandNamedArgument(
-                'index', 'list index', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], false,
-            ),
-            SlashCommandNamedArgument.fromProps({
-                name: 'as',
-                description: 'change the type of the value when used with index',
-                forceEnum: true,
-                enumProvider: commonEnumProviders.types,
-                isRequired: false,
-                defaultValue: 'string',
-            }),
-        ],
-        unnamedArgumentList: [
-            new SlashCommandArgument(
-                'value', [ARGUMENT_TYPE.STRING, ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.BOOLEAN, ARGUMENT_TYPE.LIST, ARGUMENT_TYPE.DICTIONARY], true,
-            ),
-        ],
+        ...localArgs.set(),
         helpString: `
             <div>
                 Set a local variable value and pass it down the pipe. The <code>index</code> argument is optional.
@@ -984,25 +1012,7 @@ export function registerVariableCommands() {
         callback: (args, value) => String(getLocalVariable(value, args)),
         aliases: ['getchatvar'],
         returns: 'the variable value',
-        namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                enumProvider: commonEnumProviders.variables('local'),
-            }),
-            new SlashCommandNamedArgument(
-                'index', 'list index', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], false,
-            ),
-        ],
-        unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: 'key',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: false,
-                enumProvider: commonEnumProviders.variables('local'),
-            }),
-        ],
+        ...localArgs.get(),
         helpString: `
             <div>
                 Get a local variable value and pass it down the pipe. The <code>index</code> argument is optional.
@@ -1028,21 +1038,7 @@ export function registerVariableCommands() {
         callback: (args, value) => String(addLocalVariable(args.key || args.name, value)),
         aliases: ['addchatvar'],
         returns: 'the new variable value',
-        namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('local'),
-                forceEnum: false,
-            }),
-        ],
-        unnamedArgumentList: [
-            new SlashCommandArgument(
-                'value to add to the variable', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], true,
-            ),
-        ],
+        ...localArgs.add(),
         helpString: `
             <div>
                 Add a value to a local variable and pass the result down the pipe.
@@ -1061,32 +1057,7 @@ export function registerVariableCommands() {
         name: 'setglobalvar',
         callback: (args, value) => String(setGlobalVariable(args.key || args.name, value, args)),
         returns: 'the set global variable value',
-        namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('global'),
-                forceEnum: false,
-            }),
-            new SlashCommandNamedArgument(
-                'index', 'list index', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], false,
-            ),
-            SlashCommandNamedArgument.fromProps({
-                name: 'as',
-                description: 'change the type of the value when used with index',
-                forceEnum: true,
-                enumProvider: commonEnumProviders.types,
-                isRequired: false,
-                defaultValue: 'string',
-            }),
-        ],
-        unnamedArgumentList: [
-            new SlashCommandArgument(
-                'value', [ARGUMENT_TYPE.STRING, ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.BOOLEAN, ARGUMENT_TYPE.LIST, ARGUMENT_TYPE.DICTIONARY], true,
-            ),
-        ],
+        ...globalArgs.set(),
         helpString: `
             <div>
                 Set a global variable value and pass it down the pipe. The <code>index</code> argument is optional.
@@ -1109,24 +1080,7 @@ export function registerVariableCommands() {
         name: 'getglobalvar',
         callback: (args, value) => String(getGlobalVariable(value, args)),
         returns: 'global variable value',
-        namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                enumProvider: commonEnumProviders.variables('global'),
-            }),
-            new SlashCommandNamedArgument(
-                'index', 'list index', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], false,
-            ),
-        ],
-        unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: 'key',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                enumProvider: commonEnumProviders.variables('global'),
-            }),
-        ],
+        ...globalArgs.get(),
         helpString: `
             <div>
                 Get a global variable value and pass it down the pipe. The <code>index</code> argument is optional.
@@ -1151,21 +1105,7 @@ export function registerVariableCommands() {
         name: 'addglobalvar',
         callback: (args, value) => String(addGlobalVariable(args.key || args.name, value)),
         returns: 'the new variable value',
-        namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('global'),
-                forceEnum: false,
-            }),
-        ],
-        unnamedArgumentList: [
-            new SlashCommandArgument(
-                'value to add to the variable', [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING], true,
-            ),
-        ],
+        ...globalArgs.add(),
         helpString: `
             <div>
                 Add a value to a global variable and pass the result down the pipe.
@@ -1185,16 +1125,7 @@ export function registerVariableCommands() {
         callback: (_, value) => String(incrementLocalVariable(value)),
         aliases: ['incchatvar'],
         returns: 'the new variable value',
-        unnamedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('local'),
-                forceEnum: false,
-            }),
-        ],
+        unnamedArgumentList: [localArgs.key()],
         helpString: `
             <div>
                 Increment a local variable by 1 and pass the result down the pipe.
@@ -1214,16 +1145,7 @@ export function registerVariableCommands() {
         callback: (_, value) => String(decrementLocalVariable(value)),
         aliases: ['decchatvar'],
         returns: 'the new variable value',
-        unnamedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('local'),
-                forceEnum: false,
-            }),
-        ],
+        unnamedArgumentList: [localArgs.key()],
         helpString: `
             <div>
                 Decrement a local variable by 1 and pass the result down the pipe.
@@ -1242,16 +1164,7 @@ export function registerVariableCommands() {
         name: 'incglobalvar',
         callback: (_, value) => String(incrementGlobalVariable(value)),
         returns: 'the new variable value',
-        unnamedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('global'),
-                forceEnum: false,
-            }),
-        ],
+        unnamedArgumentList: [globalArgs.key()],
         helpString: `
             <div>
                 Increment a global variable by 1 and pass the result down the pipe.
@@ -1270,16 +1183,7 @@ export function registerVariableCommands() {
         name: 'decglobalvar',
         callback: (_, value) => String(decrementGlobalVariable(value)),
         returns: 'the new variable value',
-        unnamedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME],
-                isRequired: true,
-                enumProvider: commonEnumProviders.variables('global'),
-                forceEnum: false,
-            }),
-        ],
+        unnamedArgumentList: [globalArgs.key()],
         helpString: `
             <div>
                 Decrement a global variable by 1 and pass the result down the pipe.
@@ -1534,14 +1438,7 @@ export function registerVariableCommands() {
         name: 'flushvar',
         callback: async (_, value) => deleteLocalVariable(value instanceof SlashCommandClosure ? (await value.execute())?.pipe : String(value)),
         aliases: ['flushchatvar'],
-        unnamedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name or closure that returns a variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME, ARGUMENT_TYPE.CLOSURE],
-                enumProvider: commonEnumProviders.variables('local'),
-            }),
-        ],
+        unnamedArgumentList: [localArgs.flush()],
         helpString: `
             <div>
                 Delete a local variable.
@@ -1560,14 +1457,7 @@ export function registerVariableCommands() {
         name: 'flushglobalvar',
         callback: async (_, value) => deleteGlobalVariable(value instanceof SlashCommandClosure ? (await value.execute())?.pipe : String(value)),
         namedArgumentList: [],
-        unnamedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'key',
-                description: 'variable name or closure that returns a variable name',
-                typeList: [ARGUMENT_TYPE.VARIABLE_NAME, ARGUMENT_TYPE.CLOSURE],
-                enumProvider: commonEnumProviders.variables('global'),
-            }),
-        ],
+        unnamedArgumentList: [globalArgs.flush()],
         helpString: `
             <div>
                 Deletes the specified global variable.

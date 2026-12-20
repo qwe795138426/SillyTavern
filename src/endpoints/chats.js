@@ -1,4 +1,7 @@
+import { checkpointJob, prepareJobCommit } from '../background-jobs.js';
+import { recordEffects } from '../background-effects.js';
 import crypto from 'node:crypto';
+import { chatFileVersion, foregroundSaved, isStaleBackgroundSave, notifyBackgroundChange, prepareForegroundSave } from '../background-generation.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -12,6 +15,7 @@ import _ from 'lodash';
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import {
     getConfigValue,
+    getUniqueName,
     humanizedDateTime,
     tryParse,
     generateTimestamp,
@@ -293,8 +297,7 @@ function importCAIChat(userName, characterName, jsonData) {
         return [starter, ...historyData];
     }
 
-    const newChats = (jsonData.histories.histories ?? []).map(history => newChats.push(convert(history).map(obj => JSON.stringify(obj)).join('\n')));
-    return newChats;
+    return (jsonData.histories.histories ?? []).map(history => convert(history).map(obj => JSON.stringify(obj)).join('\n'));
 }
 
 /**
@@ -339,6 +342,15 @@ function importKoboldLiteChat(_userName, _characterName, data) {
     return chatData.map(obj => JSON.stringify(obj)).join('\n');
 }
 
+function parseChatRecord(line, lineNumber) {
+    if (!line.trim()) return;
+    const record = tryParse(line);
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new Error(`Invalid chat record at line ${lineNumber}`);
+    }
+    return record;
+}
+
 /**
  * Flattens `msg` and `swipes` data from Chub Chat format.
  * Only changes enough to make it compatible with the standard chat serialization format.
@@ -349,11 +361,11 @@ function importKoboldLiteChat(_userName, _characterName, data) {
  */
 function flattenChubChat(userName, characterName, lines) {
     function flattenSwipe(swipe) {
-        return swipe.message ? swipe.message : swipe;
+        return swipe?.message ?? swipe;
     }
 
-    function convert(line) {
-        const lineData = tryParse(line);
+    function convert(line, index) {
+        const lineData = parseChatRecord(line, index + 1);
         if (!lineData) return line;
 
         if (lineData.mes && lineData.mes.message) {
@@ -753,6 +765,19 @@ class IntegrityMismatchError extends Error {
     }
 }
 
+class BackgroundConflictError extends IntegrityMismatchError {}
+class VersionConflictError extends IntegrityMismatchError {}
+
+// A missing precondition is creation-only for older clients. Never turn a
+// versioned update into a creation after another tab renamed/deleted the file.
+function matchesVersion(current, expected) {
+    return current === null ? expected === undefined || expected === 'new' : current === expected;
+}
+
+function versionConflict(response) {
+    return response.status(409).send({ error: 'version_conflict' });
+}
+
 /**
  * Tries to save the chat data to a file, performing an integrity check if required.
  * @param {Array} chatData The chat array to save.
@@ -761,40 +786,109 @@ class IntegrityMismatchError extends Error {
  * @param {string} handle The users handle, passed to getBackupFunction.
  * @param {string} cardName Passed to backupChat.
  * @param {string} backupDirectory Passed to backupChat.
+ * @param {string} [progressId] Active stream identifier.
+ * @param {{version?: string, background?: object, user?: object}} [options] Single-chat write precondition.
  */
-export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory) {
-    const jsonlData = chatData?.map(m => JSON.stringify(m)).join('\n');
+export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory, progressId = undefined, options = {}) {
+    const result = await writeChat(chatData, filePath, skipIntegrityCheck, handle, cardName, backupDirectory, progressId, options);
+    return result.integrity;
+}
 
+async function writeChat(chatData, filePath, skipIntegrityCheck, handle, cardName, backupDirectory, progressId, { version, background, user, group = false }) {
     const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
     const chatIntegritySlug = doIntegrityCheck ? chatData?.[0]?.chat_metadata?.integrity : undefined;
 
-    if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
-        throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
+    // The first-line stream can still read the old inode after another save replaces it.
+    const before = chatFileVersion(filePath);
+    const valid = !chatIntegritySlug || await checkChatIntegrity(filePath, chatIntegritySlug);
+    // No await from here through the atomic replacement and receipt. Even
+    // force, missing integrity and background writes must compare versions.
+    const current = chatFileVersion(filePath);
+    const save = !group && !background && prepareForegroundSave(filePath, chatData, progressId, user);
+    if (save?.acknowledged) return { integrity: save.acknowledged, version: current };
+    if (!group && !matchesVersion(current, version)) {
+        throw new VersionConflictError('Chat integrity check failed: version conflict.');
     }
+    if (!valid || before !== current || save?.stale) {
+        const Mismatch = save?.stale ? BackgroundConflictError : IntegrityMismatchError;
+        throw new Mismatch(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
+    }
+    if (save?.integrity) {
+        const header = chatData[0];
+        chatData = [{ ...header, chat_metadata: { ...header.chat_metadata, integrity: save.integrity } }, ...chatData.slice(1)];
+    }
+    const jsonlData = chatData.map(m => JSON.stringify(m)).join('\n');
+    const committedJob = background ?? (save?.integrity ? save.job : undefined);
+    prepareJobCommit(committedJob, jsonlData);
     tryWriteFileSync(filePath, jsonlData);
+    const committed = group ? undefined : chatFileVersion(filePath);
+    if (!group) recordEffects(user, filePath, chatData, before, committed, committedJob);
+    checkpointJob(committedJob, 'saved', committed);
+    foregroundSaved(save);
+    if (!group && !committedJob) notifyBackgroundChange(user);
     // The throttled trailing call may run after a later save, so the backup clones whatever is current on disk.
     // Content only moves forward, and a deleted file makes backupChat fall back to the serialized data above.
     getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData, CHAT_BACKUPS_PREFIX, filePath);
+    return { integrity: save?.integrity, version: committed };
+}
+
+// A delta only changes the transport. Reconstruct the same snapshot used by
+// full saves, including the normal integrity, background and backup hooks.
+async function expandChatDelta(file, version, delta) {
+    const record = value => value && typeof value === 'object' && !Array.isArray(value);
+    const { header, baseCount, start, remove, insert, digest } = delta ?? {};
+    if (!record(header) || !record(header.chat_metadata) || !Number.isSafeInteger(baseCount) || baseCount < 1
+        || !Number.isSafeInteger(start) || start < 0 || start > baseCount
+        || !Number.isSafeInteger(remove) || remove < 0 || remove > 64 || remove > baseCount - start
+        || !Array.isArray(insert) || insert.length > 64 || !insert.every(record)
+        || typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) return;
+    if (!version || version === 'new' || chatFileVersion(file) !== version) throw new VersionConflictError();
+    const history = await getChatData(file);
+    if (chatFileVersion(file) !== version || history.length !== baseCount + 1) throw new VersionConflictError();
+    history.splice(start + 1, remove, ...insert);
+    history[0] = header;
+    // Match chatSnapshot in public/script.js. The integrity slug is checked
+    // separately by writeChat and can rotate on background completion.
+    const snapshot = JSON.stringify([{ ...header.chat_metadata, integrity: undefined }, history.slice(1)]);
+    if (crypto.createHash('sha256').update(snapshot).digest('hex') !== digest) throw new VersionConflictError();
+    return history;
 }
 
 router.post('/save', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         const handle = request.user.profile.handle;
         const cardName = String(request.body.avatar_url).replace('.png', '');
-        const chatData = request.body.chat;
+        let chatData = request.body.chat;
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(request.user.directories.chats, cardName, sanitize(chatFileName));
         if (!isPathUnderParent(request.user.directories.chats, chatFilePath)) {
             return response.sendStatus(400);
         }
 
+        if (request.body.delta !== undefined) {
+            if (chatData !== undefined || request.body.progressId || request.body.force) return response.status(400).send({ error: 'invalid_delta' });
+            chatData = await expandChatDelta(chatFilePath, request.body.version, request.body.delta);
+            if (!chatData) return response.status(400).send({ error: 'invalid_delta' });
+        }
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);
-            return response.send({ ok: true });
+            try {
+                const result = await writeChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups, request.body.progressId, { version: request.body.version, user: request.user });
+                return response.send({ ok: true, ...result });
+            } catch (error) {
+                if (error instanceof IntegrityMismatchError && isStaleBackgroundSave(chatFilePath, chatData)) {
+                    return response.status(409).send({ error: 'background_saved' });
+                }
+                if (error instanceof VersionConflictError) return versionConflict(response);
+                if (error instanceof BackgroundConflictError) {
+                    return response.status(409).send({ error: 'background_conflict' });
+                }
+                throw error;
+            }
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
         }
     } catch (error) {
+        if (error instanceof VersionConflictError) return versionConflict(response);
         if (error instanceof IntegrityMismatchError) {
             console.error(error.message);
             return response.status(400).send({ error: 'integrity' });
@@ -822,14 +916,12 @@ export async function getChatData(chatFilePath) {
     }
 
     if (chatJSON.length > 0) {
-        const lines = chatJSON.split('\n');
-        // Parse each line as JSON in a single pass, skipping lines that are not valid JSON.
-        // Avoids the intermediate arrays previously produced by lines.map(...).filter(...).
-        for (const line of lines) {
-            const parsedLine = tryParse(line);
-            if (parsedLine) {
-                chatData.push(parsedLine);
-            }
+        // A partial load can later be saved over the original chat. Refuse
+        // malformed records, while tolerating a UTF-8 BOM and blank lines.
+        let lineNumber = 0;
+        for (const line of chatJSON.replace(/^\uFEFF/, '').split('\n')) {
+            const parsedLine = parseChatRecord(line, ++lineNumber);
+            if (parsedLine) chatData.push(parsedLine);
         }
     } else {
         console.warn(`File not found: ${chatFilePath}. The chat does not exist or is empty.`);
@@ -845,12 +937,13 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
         if (!isPathUnderParent(request.user.directories.chats, directoryPath)) {
             return response.sendStatus(400);
         }
+        response.set('X-ST-Chat-Delta', 'splice-v1');
         const chatDirExists = fs.existsSync(directoryPath);
 
         //if no chat dir for the character is found, make one with the character name
         if (!chatDirExists) {
             fs.mkdirSync(directoryPath);
-            return response.send([]);
+            return response.set('X-ST-Chat-Version', 'new').send([]);
         }
 
         if (!request.body.file_name) {
@@ -860,7 +953,15 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
 
-        return response.send(await getChatData(chatFilePath));
+        // Never attach a newer version to bytes read from an old inode.
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const version = chatFileVersion(chatFilePath);
+            const data = await getChatData(chatFilePath);
+            if (version === chatFileVersion(chatFilePath)) {
+                return response.set('X-ST-Chat-Version', version ?? 'new').send(data);
+            }
+        }
+        return versionConflict(response);
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
@@ -885,6 +986,9 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         console.debug('Old chat name', pathToOriginalFile);
         console.debug('New chat name', pathToRenamedFile);
 
+        if (!request.body.is_group && (!request.body.version || chatFileVersion(pathToOriginalFile) !== request.body.version)) {
+            return versionConflict(response);
+        }
         if (!fs.existsSync(pathToOriginalFile) || fs.existsSync(pathToRenamedFile)) {
             console.error('Either Source or Destination files are not available');
             return response.status(400).send({ error: true });
@@ -898,10 +1002,11 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
             return response.status(400).send({ error: true });
         }
 
-        fs.copyFileSync(pathToOriginalFile, pathToRenamedFile);
+        fs.copyFileSync(pathToOriginalFile, pathToRenamedFile, fs.constants.COPYFILE_EXCL);
         fs.unlinkSync(pathToOriginalFile);
         console.info('Successfully renamed chat file.');
-        return response.send({ ok: true, sanitizedFileName });
+        const version = request.body.is_group ? undefined : chatFileVersion(pathToRenamedFile);
+        return response.send({ ok: true, sanitizedFileName, version });
     } catch (error) {
         console.error('Error renaming chat file:', error);
         return response.status(500).send({ error: true });
@@ -920,6 +1025,7 @@ router.post('/delete', validateAvatarUrlMiddleware, function (request, response)
         if (!isPathUnderParent(request.user.directories.chats, chatFilePath)) {
             return response.sendStatus(400);
         }
+        if (!request.body.version || chatFileVersion(chatFilePath) !== request.body.version) return versionConflict(response);
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
             removeBackupFunction(request.user.profile.handle, dirName);
@@ -983,49 +1089,45 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
         // which is O(n^2) for long exported chats.
         /** @type {string[]} */
         const chunks = [];
-        rl.on('line', (line) => {
-            const data = JSON.parse(line);
-            // Skip non-printable/prompt-hidden messages
-            if (data.is_system) {
-                return;
+        try {
+            for await (const line of rl) {
+                if (!line.trim()) continue;
+                const data = JSON.parse(line.replace(/^\uFEFF/, ''));
+                if (data.is_system || !data.mes) continue;
+                const message = (data?.extra?.display_text || data.mes).replace(/\r?\n/g, '\n');
+                chunks.push(`${data.name}: ${message}\n\n`);
             }
-            if (data.mes) {
-                const name = data.name;
-                const message = (data?.extra?.display_text || data?.mes || '').replace(/\r?\n/g, '\n');
-                chunks.push(`${name}: ${message}\n\n`);
-            }
-        });
-        rl.on('close', () => {
-            const successMessage = {
-                message: `Chat saved to ${exportfilename}`,
-                result: chunks.join(''),
-            };
-            console.info(`Chat exported as ${exportfilename}`);
-            return response.status(200).json(successMessage);
-        });
+        } finally {
+            readStream.destroy();
+        }
+        console.info(`Chat exported as ${exportfilename}`);
+        return response.status(200).json({ message: `Chat saved to ${exportfilename}`, result: chunks.join('') });
     } catch (err) {
         console.error('chat export failed.', err);
         return response.sendStatus(400);
     }
 });
 
-router.post('/group/import', function (request, response) {
+function importedChatName(directory, base) {
+    const name = getUniqueName(base, candidate => fs.existsSync(path.join(directory, `${candidate}.jsonl`)), { startIndex: 0 });
+    if (!name) throw new Error('Could not allocate an imported chat name');
+    return name;
+}
+
+router.post('/group/import', async function (request, response) {
+    if (!request.file) return response.sendStatus(400);
+    const pathToUpload = path.join(request.file.destination, request.file.filename);
     try {
-        const filedata = request.file;
-
-        if (!filedata) {
-            return response.sendStatus(400);
-        }
-
-        const chatname = humanizedDateTime();
-        const pathToUpload = path.join(filedata.destination, filedata.filename);
+        if (!(await getChatData(pathToUpload)).length) return response.sendStatus(400);
+        const chatname = importedChatName(request.user.directories.groupChats, humanizedDateTime());
         const pathToNewFile = path.join(request.user.directories.groupChats, `${chatname}.jsonl`);
-        fs.copyFileSync(pathToUpload, pathToNewFile);
-        fs.unlinkSync(pathToUpload);
+        fs.copyFileSync(pathToUpload, pathToNewFile, fs.constants.COPYFILE_EXCL);
         return response.send({ res: chatname });
     } catch (error) {
         console.error(error);
         return response.send({ error: true });
+    } finally {
+        fs.rmSync(pathToUpload, { force: true });
     }
 });
 
@@ -1047,12 +1149,17 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
         return response.sendStatus(400);
     }
 
+    const pathToUpload = path.join(request.file.destination, request.file.filename);
     try {
-        const pathToUpload = path.join(request.file.destination, request.file.filename);
-        const data = fs.readFileSync(pathToUpload, 'utf8');
+        const data = fs.readFileSync(pathToUpload, 'utf8').replace(/^\uFEFF/, '');
+        const saveImportedChat = (chat) => {
+            const base = `${characterName} - ${humanizedDateTime()} imported`;
+            const fileName = `${importedChatName(directoryPath, base)}.jsonl`;
+            writeFileAtomicSync(path.join(directoryPath, fileName), chat, 'utf8');
+            fileNames.push(fileName);
+        };
 
         if (format === 'json') {
-            fs.unlinkSync(pathToUpload);
             const jsonData = JSON.parse(data);
 
             /** @type {function(string, string, object): string|string[]} */
@@ -1073,20 +1180,9 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
                 return response.send({ error: true });
             }
 
-            const handleChat = (chat) => {
-                const fileName = `${characterName} - ${humanizedDateTime()} imported.jsonl`;
-                const filePath = path.join(directoryPath, fileName);
-                fileNames.push(fileName);
-                writeFileAtomicSync(filePath, chat, 'utf8');
-            };
-
             const chat = importFunc(userName, characterName, jsonData);
-
-            if (Array.isArray(chat)) {
-                chat.forEach(handleChat);
-            } else {
-                handleChat(chat);
-            }
+            if (Array.isArray(chat)) chat.forEach(saveImportedChat);
+            else saveImportedChat(chat);
 
             return response.send({ res: true, fileNames });
         }
@@ -1102,31 +1198,16 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
                 return response.send({ error: true });
             }
 
-            // Do a tiny bit of work to import Chub Chat data
-            // Processing the entire file is so fast that it's not worth checking if it's a Chub chat first
-            let flattenedChat = data;
-            try {
-                // flattening is unlikely to break, but it's not worth failing to
-                // import normal chats in an attempt to import a Chub chat
-                flattenedChat = flattenChubChat(userName, characterName, lines);
-            } catch (error) {
-                console.warn('Failed to flatten Chub Chat data: ', error);
-            }
-
-            const fileName = `${characterName} - ${humanizedDateTime()} imported.jsonl`;
-            const filePath = path.join(directoryPath, fileName);
-            fileNames.push(fileName);
-            if (flattenedChat !== data) {
-                writeFileAtomicSync(filePath, flattenedChat, 'utf8');
-            } else {
-                fs.copyFileSync(pathToUpload, filePath);
-            }
-            fs.unlinkSync(pathToUpload);
-            response.send({ res: true, fileNames });
+            // Validate all rows before publishing the imported chat.
+            saveImportedChat(flattenChubChat(userName, characterName, lines));
+            return response.send({ res: true, fileNames });
         }
+        return response.sendStatus(400);
     } catch (error) {
         console.error(error);
         return response.send({ error: true });
+    } finally {
+        fs.rmSync(pathToUpload, { force: true });
     }
 });
 
@@ -1198,7 +1279,7 @@ router.post('/group/save', async function (request, response) {
         const chatData = request.body.chat;
 
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);
+            await writeChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups, undefined, { group: true });
             return response.send({ ok: true });
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
@@ -1286,6 +1367,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
 
         for (const chatFile of chatFiles) {
             const matcher = query ? hasTextMatch : null;
+            const version = group_id ? undefined : chatFileVersion(chatFile);
             const chatInfo = await getChatInfo(chatFile, {}, false, matcher);
             const hasMatch = chatInfo.match || hasTextMatch([chatInfo.file_id ?? '']);
 
@@ -1303,6 +1385,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             if (!query || hasMatch) {
                 results.push({
                     file_name: chatInfo.file_id,
+                    version,
                     file_size: chatInfo.file_size,
                     message_count: chatInfo.chat_items,
                     last_mes: chatInfo.last_mes,
@@ -1405,7 +1488,7 @@ router.post('/recent', async function (request, response) {
             const withMetadata = !!request.body.metadata;
             return file.groupId
                 ? getChatInfo(file.filePath, { group: file.groupId }, withMetadata)
-                : getChatInfo(file.filePath, { avatar: file.pngFile }, withMetadata);
+                : getChatInfo(file.filePath, { avatar: file.pngFile, version: chatFileVersion(file.filePath) }, withMetadata);
         });
 
         const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);

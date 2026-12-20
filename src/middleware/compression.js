@@ -1,8 +1,8 @@
 import zlib from 'node:zlib';
 
-import compressible from 'compressible';
+import { compressible } from 'compressible';
 import onHeaders from 'on-headers';
-import vary from 'vary';
+import { vary } from 'vary';
 
 /**
  * @typedef {object} CompressionOptions

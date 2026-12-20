@@ -3,6 +3,7 @@ import {
     event_types,
     eventSource,
     getRequestHeaders,
+    fetchGeneration,
     getStoppingStrings,
     resultCheckStatus,
     saveSettingsDebounced,
@@ -738,11 +739,12 @@ function tryParseStreamingError(response, decoded) {
     }
 }
 
-export async function generateNovelWithStreaming(generate_data, signal) {
+export async function generateNovelWithStreaming(generate_data, signal, background = {}, assertTarget = undefined) {
     generate_data.streaming = nai_settings.streaming_novel;
 
-    const response = await fetch('/api/novelai/generate', {
-        headers: getRequestHeaders(),
+    const response = await fetchGeneration('/api/novelai/generate', {
+        assertTarget,
+        headers: { ...getRequestHeaders(), ...background },
         body: JSON.stringify(generate_data),
         method: 'POST',
         signal: signal,
@@ -753,7 +755,7 @@ export async function generateNovelWithStreaming(generate_data, signal) {
     }
     return async function* streamData() {
         let text = '';
-        for await (const rawData of readEventSource(response.body)) {
+        for await (const rawData of readEventSource(response.body, 'token-eof')) {
             const data = JSON.parse(rawData);
 
             if (data.token) {

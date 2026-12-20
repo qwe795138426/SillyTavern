@@ -386,7 +386,7 @@ async function queryCollection(directories, collectionId, source, sourceSettings
     const store = await getIndex(directories, collectionId, source, sourceSettings);
     const vector = await getVector(source, sourceSettings, searchText, true, directories);
 
-    const result = await store.queryItems(vector, topK);
+    const result = await store.queryItems(vector, searchText, topK);
     const metadata = result.filter(x => x.score >= threshold).map(x => x.item.metadata);
     const hashes = result.map(x => Number(x.item.metadata.hash));
     return { metadata, hashes };
@@ -410,7 +410,7 @@ async function multiQueryCollection(directories, collectionIds, source, sourceSe
 
     for (const collectionId of collectionIds) {
         const store = await getIndex(directories, collectionId, source, sourceSettings);
-        const result = await store.queryItems(vector, topK);
+        const result = await store.queryItems(vector, searchText, topK);
         results.push(...result.map(result => ({ collectionId, result })));
     }
 

@@ -1,5 +1,6 @@
 import { power_user } from './power-user.js';
 import { delay } from './utils.js';
+import { createStreamCheck } from './util/stream-completion.js';
 
 // Symbol for not primary swipe error
 const NOT_PRIMARY = Symbol('not_primary_swipe');
@@ -17,10 +18,12 @@ class EventSourceStream {
         let skipLF = false;
         let eventType = '';
         let eventData = '';
-        function processLine(line, controller) {
+        const processLine = (line, controller) => {
             if (!line) {
                 if (eventData) {
-                    controller.enqueue(new MessageEvent(eventType || 'message', { data: eventData.slice(0, -1), lastEventId }));
+                    const event = new MessageEvent(eventType || 'message', { data: eventData.slice(0, -1), lastEventId });
+                    this.observe?.(event);
+                    controller.enqueue(event);
                 }
                 eventType = '';
                 eventData = '';
@@ -33,7 +36,8 @@ class EventSourceStream {
             if (field === 'data') eventData += value + '\n';
             if (field === 'event') eventType = value;
             if (field === 'id' && !value.includes('\0')) lastEventId = value;
-        }
+        };
+        this.hasPartialFrame = () => !!(streamBuffer || eventData || eventType);
 
         const sseStream = new TransformStream({
             transform(chunk, controller) {
@@ -336,6 +340,8 @@ export class SmoothEventSourceStream extends EventSourceStream {
 
                     const json = JSON.parse(data);
 
+                    // Repeating a frame per character would duplicate tool arguments.
+                    if (json?.choices?.[0]?.delta?.tool_calls || json?.choices?.[0]?.message?.tool_calls) return controller.enqueue(event);
                     if (!json) {
                         lastStr = '';
                         return controller.enqueue(event);
@@ -359,8 +365,8 @@ export class SmoothEventSourceStream extends EventSourceStream {
     }
 }
 
-export function getEventSourceStream() {
-    if (power_user.smooth_streaming) {
+export function getEventSourceStream(smooth = power_user.smooth_streaming) {
+    if (smooth) {
         return new SmoothEventSourceStream();
     }
 
@@ -370,14 +376,33 @@ export function getEventSourceStream() {
 /**
  * Read completion events, cancelling upstream on [DONE], consumer exit or parse error.
  * @param {ReadableStream<Uint8Array>} body Response body
+ * @param {string} [protocol] Provider of the outgoing request, fixed before reading.
+ * @param {boolean} [smooth] Apply the UI streaming effect.
  * @returns {AsyncGenerator<string>}
  */
-export async function* readEventSource(body) {
-    const reader = body.pipeThrough(getEventSourceStream()).getReader();
+export async function* readEventSource(body, protocol = '', smooth = undefined) {
+    const stream = getEventSourceStream(smooth);
+    const check = protocol && createStreamCheck(protocol);
+    let ended = false;
+    // Observe the wire frame before smoothing can split or omit an empty final delta.
+    stream.observe = event => {
+        if (ended) return;
+        if (event.type === 'error') throw new Error('Generation stream returned an error event');
+        if (event.data === '[DONE]') {
+            ended = true;
+            if (check) check.finish(true);
+        } else if (check) check.observe(JSON.parse(event.data));
+    };
+    const reader = body.pipeThrough(stream).getReader();
     try {
         while (true) {
             const { done, value } = await reader.read();
-            if (done || value.data === '[DONE]') return;
+            if (done) {
+                if (!check || stream.hasPartialFrame()) throw new Error('Incomplete generation stream');
+                check.finish(false);
+                return;
+            }
+            if (value.data === '[DONE]') return;
             yield value.data;
         }
     } finally {

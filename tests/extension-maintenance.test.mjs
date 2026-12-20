@@ -217,6 +217,61 @@ function vectorFixture() {
     return { ctx, VM, active, ...load(part(memory, '    function createVectorInjectionMeta', '    async function opmt('), env, 'executeVectorSearch,injectVectorIntoRequestBody') };
 }
 
+test('Memory Context: draft render and delayed summary retry cannot process a replacement turn', () => {
+    const timers = new Map();
+    const pendingTimers = {};
+    let loads = 0;
+    const ctx = { chatId: 'A', chat: [{ mes: 'partial', extra: { background_draft: 'job' } }] };
+    const window = { isSummarizing: false };
+    const { omsg } = load(part(memory, '    function omsg(id)', '    async function ochat()'), {
+        C: { masterSwitch: true }, m: { ctx: () => ctx, gid: () => ctx.chatId, load: () => loads++ },
+        pendingTimers, window, setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout: fn => timers.delete(fn),
+    }, 'omsg');
+    const fire = ms => {
+        const fn = [...timers.keys()].find(fn => timers.get(fn) === ms);
+        assert.ok(fn); timers.delete(fn); fn();
+    };
+    omsg(0);
+    assert.equal(timers.size, 0);
+    ctx.chat[0] = { mes: 'complete', extra: { background_id: 'job' } };
+    window.isSummarizing = true;
+    omsg(0); fire(1000);
+    assert.equal(timers.size, 1);
+    ctx.chatId = 'B';
+    ctx.chat[0] = { mes: 'replacement' };
+    window.isSummarizing = false;
+    fire(2000);
+    assert.equal(timers.size, 0);
+    assert.equal(loads, 0);
+    assert.deepEqual(pendingTimers, {});
+});
+
+test('Memory Context: managed render and an earlier untagged render timer leave execution to the receipt', () => {
+    const message = { mes: 'streaming', extra: {} };
+    const ctx = { chatId: 'A', chat: [message], registerBackgroundEffect: noop };
+    let loads = 0;
+    const timers = [];
+    const { omsg } = load(part(memory, '    function omsg(id)', '    async function ochat()'), {
+        C: { masterSwitch: true }, m: { ctx: () => ctx, gid: () => ctx.chatId, load: () => loads++ },
+        pendingTimers: {}, window: {}, setTimeout(fn) { timers.push(fn); return fn; }, clearTimeout: noop,
+    }, 'omsg');
+    omsg(0);
+    message.extra.background_id = 'job';
+    omsg(0);
+    assert.equal(timers.length, 1);
+    timers[0]();
+    assert.equal(loads, 0);
+});
+
+test('Memory Context: re-ranking does not mutate shared results across repeated recall', async () => {
+    const f = vectorFixture();
+    const results = [{ text: 'Name: question', score: 0.5 }];
+    f.VM.search = async () => results;
+    for (let i = 0; i < 12; i++) assert.ok(await f.executeVectorSearch(f.ctx.chat));
+    assert.equal(results[0].score, 0.5);
+    assert.equal(f.active.size, 0);
+});
+
 test('Memory Context vector timeouts released and stale recall ignored', async () => {
     const f = vectorFixture();
     for (let i = 0; i < 12; i++) assert.equal(await f.executeVectorSearch(f.ctx.chat), 'A-memory');
@@ -313,6 +368,37 @@ test('Anima switch during worldbook lookup avoids stale writes', async () => {
     await f.run();
     assert.deepEqual(f.books, { A: [], B: [] });
 });
+
+test('Anima: duplicate end notifications for a background reply trigger one status update', async () => {
+    const eventSource = new EventEmitter();
+    const ctx = { chatId: 'A', chat: [{ mes: 'complete', extra: { background_id: 'id' } }] };
+    const calls = [];
+    const code = part(third('Anima-Memory-System/index.js'), '      context.eventSource.on("generation_ended"', '      context.eventSource.on("message_edited"');
+    load('let chatGeneration = 1, isGenerationActive = true, wasGenerationStopped = false, generationRevision = 1, preSwipeContent = null, completedBackgroundId;\n' + code,
+        { context: { eventSource }, SillyTavern: { getContext: () => ctx }, setTimeout: fn => setImmediate(fn),
+            window: { TavernHelper: { getChatMessages: () => [{ role: 'assistant', message: 'complete', message_id: 0 }], getVariables: () => ({}) } },
+            clearRagEntry: () => calls.push('rag'), clearKnowledgeEntry: () => calls.push('knowledge'), checkReplyIntegrity: () => true,
+            triggerAutomationCheck: () => calls.push('summary'), handleStatusUpdate: () => calls.push('status') }, '');
+    await Promise.all([eventSource.emit(event_types.GENERATION_ENDED), eventSource.emit(event_types.GENERATION_ENDED)]);
+    await eventSource.emit(event_types.GENERATION_ENDED);
+    assert.deepEqual(calls, ['rag', 'knowledge', 'summary', 'status']);
+});
+
+for (const reason of ['draft', 'replaced', 'edited']) {
+    test(`Anima generation end ignores ${reason} during delayed completion`, async () => {
+        const eventSource = new EventEmitter();
+        const ctx = { chatId: 'A', chat: [{ mes: 'partial', extra: reason === 'draft' ? { background_draft: 'task' } : {} }] };
+        let reads = 0;
+        const code = part(third('Anima-Memory-System/index.js'), '      context.eventSource.on("generation_ended"', '      context.eventSource.on("message_edited"');
+        load('let chatGeneration = 1, isGenerationActive = true, wasGenerationStopped = false, generationRevision = 1;\n' + code,
+            { context: { eventSource }, SillyTavern: { getContext: () => ctx }, window: { TavernHelper: { getChatMessages() { reads++; return []; } } }, setTimeout: fn => setImmediate(fn) }, '');
+        const pending = eventSource.emit(event_types.GENERATION_ENDED);
+        if (reason === 'replaced') ctx.chat[0] = { mes: 'reloaded', extra: { background_id: 'task' } };
+        if (reason === 'edited') ctx.chat[0].mes = 'edited';
+        await pending;
+        assert.equal(reads, 0);
+    });
+}
 
 test('Anima generation end cannot touch a different chat during the post-stream delay', async () => {
     const eventSource = new EventEmitter();

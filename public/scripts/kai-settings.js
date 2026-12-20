@@ -1,5 +1,6 @@
 import {
     getRequestHeaders,
+    fetchGeneration,
     saveSettingsDebounced,
     getStoppingStrings,
     substituteParams,
@@ -226,9 +227,10 @@ function tryParseStreamingError(response, decoded) {
     }
 }
 
-export async function generateKoboldWithStreaming(generate_data, signal) {
-    const response = await fetch('/api/backends/kobold/generate', {
-        headers: getRequestHeaders(),
+export async function generateKoboldWithStreaming(generate_data, signal, background = {}, assertTarget = undefined) {
+    const response = await fetchGeneration('/api/backends/kobold/generate', {
+        assertTarget,
+        headers: { ...getRequestHeaders(), ...background },
         body: JSON.stringify(generate_data),
         method: 'POST',
         signal: signal,
@@ -239,7 +241,7 @@ export async function generateKoboldWithStreaming(generate_data, signal) {
     }
     return async function* streamData() {
         let text = '';
-        for await (const rawData of readEventSource(response.body)) {
+        for await (const rawData of readEventSource(response.body, 'token-eof')) {
             const data = JSON.parse(rawData);
             if (data?.token) {
                 text += data.token;

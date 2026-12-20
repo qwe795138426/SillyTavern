@@ -5230,6 +5230,10 @@
                                     <small data-i18n="Clean-Up">Clean-Up</small>
                                 </div>
                             </div>
+                            <label class="checkbox_label" for="background_generation" title="普通单聊断开后服务器继续生成并保存文本。仍会产生模型费用。">
+                                <input id="background_generation" type="checkbox" checked />
+                                <span>关闭页面后继续生成（普通单聊）</span>
+                            </label>
                             <label id="smooth_streaming_control" class="checkbox_label" for="smooth_streaming">
                                 <input id="smooth_streaming" type="checkbox" />
                                 <div class="flex-container alignItemsBaseline">
@@ -8168,6 +8172,10 @@
             <a id="option_close_chat">
                 <i class="fa-lg fa-solid fa-times"></i>
                 <span data-i18n="Close chat">Close chat</span>
+            </a>
+            <a id="option_tasks" role="button" tabindex="0" aria-haspopup="dialog">
+                <i class="fa-lg fa-solid fa-list-check"></i>
+                <span>任务管理</span>
             </a>
             <a id="option_select_chat">
                 <i class="fa-lg fa-solid fa-address-book"></i>

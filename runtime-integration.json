@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "hostRepository": "https://github.com/qwe795138426/SillyTavern",
+  "hostBranch": "maintenance/integration",
+  "runtime": {
+    "default": "bun",
+    "validatedBun": "1.5.0",
+    "nodeFallback": ">=26"
+  },
+  "defaults": {
+    "experimentalServices": false,
+    "animaStatusMode": "legacy"
+  },
+  "plugins": [
+    {
+      "repository": "https://github.com/qwe795138426/anima-rag",
+      "branch": "maintenance/integration",
+      "commit": "aa4cace2a702c73728be8a2ac136026adc979478"
+    },
+    {
+      "repository": "https://github.com/qwe795138426/Anima-Memory-System",
+      "branch": "maintenance/integration",
+      "commit": "4449bdd4834efec1d74026bd517ef50ef3b5b1e0"
+    },
+    {
+      "repository": "https://github.com/qwe795138426/JS-Slash-Runner",
+      "branch": "maintenance/integration",
+      "commit": "35c4e7a91d4ed12b10d5342184bdc0bc7662a63a"
+    },
+    {
+      "repository": "https://github.com/qwe795138426/ST-Prompt-Template",
+      "branch": "maintenance/integration",
+      "commit": "d6ecead6d88c61c5537e4b1ca4ae8c6d9241acd3"
+    },
+    {
+      "repository": "https://github.com/qwe795138426/advanced-preset",
+      "branch": "maintenance/integration",
+      "commit": "16d164890e4d88826eeedb827bc837a04309bdeb"
+    },
+    {
+      "repository": "https://github.com/qwe795138426/Extension-WebSearch",
+      "branch": "maintenance/integration",
+      "commit": "9f4ee0cb36dd21bb6dd95e013071a52c61d873ef"
+    },
+    {
+      "repository": "https://github.com/qwe795138426/Vertex-Custom-Models",
+      "branch": "maintenance/integration",
+      "commit": "936bb3ad6e2cd2028b8f5d4180ad7aac5bfb63b0"
+    }
+  ]
+}

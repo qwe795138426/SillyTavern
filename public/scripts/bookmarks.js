@@ -230,7 +230,7 @@ export async function createBranch(mesId, { swipeId = null } = {}) {
     if (selected_group) {
         await saveGroupBookmarkChat(selected_group, name, newMetadata, mesId, branchChatSnapshot);
     } else {
-        await saveChat({ chatName: name, withMetadata: newMetadata, mesId, chatData: branchChatSnapshot });
+        if (await saveChat({ chatName: name, withMetadata: newMetadata, mesId, chatData: branchChatSnapshot }) === false) return;
     }
     // append to branches list if it exists
     // otherwise create it
@@ -287,7 +287,7 @@ export async function createNewBookmark(mesId, { forceName = null } = {}) {
     if (selected_group) {
         await saveGroupBookmarkChat(selected_group, name, newMetadata, mesId);
     } else {
-        await saveChat({ chatName: name, withMetadata: newMetadata, mesId });
+        if (await saveChat({ chatName: name, withMetadata: newMetadata, mesId }) === false) return null;
     }
 
     lastMes.extra.bookmark_link = name;

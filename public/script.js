@@ -1,5 +1,6 @@
 import {
     showdown,
+    sha256,
     moment,
     DOMPurify,
     hljs,
@@ -59,6 +60,8 @@ import {
     generateGroupWrapper,
     is_group_generating,
     resetSelectedGroup,
+    captureGroupSession,
+    getGroupSaveSession,
     select_group_chats,
     regenerateGroup,
     group_generation_id,
@@ -183,6 +186,7 @@ import {
     trimSpaces,
     clamp,
     shakeElement,
+    getStringHash,
     createTimeout,
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
@@ -231,6 +235,10 @@ import {
     getInstructStoppingSequences,
 } from './scripts/instruct-mode.js';
 import { initLocales, t } from './scripts/i18n.js';
+import { initTaskPanel } from './scripts/task-panel.js';
+import { pageBus, runtimeEvents } from './scripts/util/runtime-bus.js';
+import { installGenerationGuard } from './scripts/util/generation-guard.js';
+import { beginBackground, backgroundPending, cancelBackground, captureBackgroundTurn, finishBackground, initBackgroundGeneration, interruptedBackground } from './scripts/background-generation.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
     user_avatar,
@@ -287,6 +295,7 @@ import { MacroEngine } from './scripts/macros/engine/MacroEngine.js';
 import { addChatBackupsBrowser } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
+import { createChatDelta, serializeChatRows } from './scripts/util/chat-delta.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 
 // API OBJECT FOR EXTERNAL WIRING
@@ -597,7 +606,6 @@ export const ANIMATION_DURATION_DEFAULT = 125;
 export let animation_duration = ANIMATION_DURATION_DEFAULT;
 export let animation_easing = 'ease-in-out';
 let popup_type = '';
-let chat_file_for_del = '';
 export let online_status = 'no_connection';
 
 export let is_send_press = false; //Send generation
@@ -644,11 +652,21 @@ export let active_group = '';
 
 export const entitiesFilter = new FilterHelper(printCharactersDebounced);
 
+let generationProtocol;
+let generationClockOffset = 0;
+
+// The default is for standalone requests made through the legacy plugin API.
+// Only Generate adds chat coordinates, and only on the actual model request.
+function generationIntent(target) {
+    return encodeURIComponent(JSON.stringify({ protocol: generationProtocol, id: uuidv4(), time: Date.now() + generationClockOffset, ...target }));
+}
+
 export function getRequestHeaders({ omitContentType = false } = {}) {
     const headers = {
         'Content-Type': 'application/json',
         'X-CSRF-Token': token,
     };
+    if (generationProtocol) headers['X-ST-Generation'] = generationIntent({ mode: 'aux' });
 
     if (omitContentType) {
         delete headers['Content-Type'];
@@ -672,21 +690,91 @@ $.ajaxPrefilter((options, originalOptions, xhr) => {
  * Pings the STserver to check if it is reachable.
  * @returns {Promise<boolean>} True if the server is reachable, false otherwise.
  */
-export async function pingServer() {
+export async function pingServer(checkGeneration = false, writing = false) {
     try {
         const result = await fetch('api/ping', {
             method: 'POST',
+            redirect: 'error',
+            signal: AbortSignal.timeout(15000),
             headers: getRequestHeaders({ omitContentType: true }),
         });
 
-        if (!result.ok) {
+        if (checkGeneration && !writing && result.headers.get('X-ST-Generation-State') === 'maintenance') {
+            generationNotice('服务器维护中，已暂停新生成。请等待维护解除，在途请求仍可保存。');
             return false;
         }
-
-        return true;
+        if (checkGeneration && (!generationProtocol || result.headers.get('X-ST-Generation-Protocol') !== generationProtocol)) {
+            generationNotice('页面与服务器版本不兼容。请保留草稿并刷新页面，核对在途请求后再发送。');
+            return false;
+        }
+        if (!result.ok && checkGeneration) generationNotice('无法确认服务器状态，已暂停发送。');
+        return result.ok;
     } catch (error) {
+        if (checkGeneration) generationNotice('无法连接服务器，已暂停发送。');
         console.error('Error pinging server', error);
         return false;
+    }
+}
+
+function generationNotice(message, draft = '') {
+    const text = draft || document.getElementById('send_textarea')?.value;
+    const options = { timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: !text };
+    if (text) {
+        message += ' 点击此提示下载本次输入的文本副本。';
+        options.onclick = () => download(text, 'draft.txt', 'text/plain');
+    }
+    toastr.warning(message, undefined, options);
+}
+
+function unknownGeneration() {
+    generationNotice('生成结果未知，可能已经计费。请检查任务记录、聊天和用量，勿重复发送。');
+}
+
+export async function fetchGeneration(url, options) {
+    // Wait for this page's save both here and after the guard's asynchronous ping.
+    // The synchronous owner check below still runs immediately before dispatch.
+    const session = options.assertTarget && ChatSaveDeadline.current();
+    if (session) {
+        // One budget across successive owners and the guard's second check.
+        // Never race the actual model POST: a timed-out continuation could bill later.
+        const until = performance.now() + 15000;
+        const beforeGeneration = async () => {
+            while (session === ChatSaveDeadline.current() && session.pending) {
+                const remaining = until - performance.now();
+                if (remaining <= 0) throw ChatSaveDeadline.refusal('save_wait_timeout');
+                let timer;
+                try {
+                    await Promise.race([session.pending, new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(ChatSaveDeadline.refusal('save_wait_timeout')), remaining);
+                    })]);
+                } finally {
+                    clearTimeout(timer);
+                }
+            }
+            if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
+        };
+        options = { ...options, beforeGeneration };
+        if (session.loading) throw { error: { message: '未发送生成请求：群聊尚未加载成功。请保留草稿并重新打开聊天核对。' } };
+        if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
+        if (session.pending) await beforeGeneration();
+    }
+    options.assertTarget?.(options.headers);
+    // Track only page-owned generations. A standalone plugin failure must
+    // not block the chat which happened to be visible during its request.
+    const turn = options.assertTarget && JSON.parse(decodeURIComponent(options.headers['X-ST-Generation'])).mode !== 'aux' && chat.at(-1);
+    try {
+        const response = await fetch(url, { ...options, redirect: 'error' });
+        if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('provider', { status: response.status });
+        // Legacy adapters may wrap upstream failures in HTTP 200 or 400.
+        // A maintenance refusal before dispatch carries no result marker.
+        if (turn && (response.status === 502 || response.headers.get('X-ST-Generation-Result') === 'unknown')) {
+            unknownTurns.add(turn);
+            if (response.status < 500 || response.status === 503) unknownGeneration();
+        }
+        return response;
+    } catch (error) {
+        if (turn && (error?.name === 'TypeError' || error?.name === 'TimeoutError')) unknownTurns.add(turn);
+        throw error;
     }
 }
 
@@ -696,6 +784,11 @@ async function firstLoadInit() {
         const tokenResponse = await fetch('/csrf-token');
         const tokenData = await tokenResponse.json();
         token = tokenData.token;
+        if (tokenData.generationProtocol?.startsWith('chat-v1.') && Number.isSafeInteger(tokenData.serverTime)) {
+            generationProtocol = tokenData.generationProtocol;
+            generationClockOffset = tokenData.serverTime - Date.now();
+        }
+        installGenerationGuard({ check: writing => pingServer(true, writing), notice: generationNotice, unknown: unknownGeneration });
     } catch {
         toastr.error(t`Couldn't get CSRF token. Please refresh the page.`, t`Error`, { timeOut: 0, extendedTimeOut: 0, preventDuplicates: true });
         throw new Error('Initialization failed');
@@ -796,6 +889,8 @@ async function firstLoadInit() {
     await eventSource.emit(event_types.APP_INITIALIZED);
     await initLoaderHandle.hide();
     await fixViewport();
+    initBackgroundGeneration();
+    initTaskPanel(getRequestHeaders, pageBus.api);
     await eventSource.emit(event_types.APP_READY);
 }
 
@@ -1404,19 +1499,19 @@ export async function getCharacters() {
     }
 }
 
-async function delChat(chatfile) {
+async function delChat(chatfile, version) {
+    const avatar = characters[this_chid].avatar;
+    const generation = chatLoadGeneration;
     const response = await fetch('/api/chats/delete', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({
-            chatfile: chatfile,
-            avatar_url: characters[this_chid].avatar,
-        }),
+        body: JSON.stringify({ chatfile, avatar_url: avatar, version }),
     });
+    if (response.status === 409) toastr.warning('聊天版本已变化，未删除。请重新打开聊天后再确认。');
     if (response.ok === true) {
         // choose another chat if current was deleted
-        const name = chatfile.replace('.jsonl', '');
-        if (name === characters[this_chid].chat) {
+        const name = chatfile.replace(/\.jsonl$/, '');
+        if (generation === chatLoadGeneration && !selected_group && avatar === characters[this_chid]?.avatar && name === characters[this_chid]?.chat) {
             chat_metadata = {};
             await replaceCurrentChat();
         }
@@ -1428,9 +1523,10 @@ async function delChat(chatfile) {
  * Deletes a character chat by its name.
  * @param {string} characterId Character ID to delete chat for
  * @param {string} fileName Name of the chat file to delete (without .jsonl extension)
- * @returns {Promise<void>} A promise that resolves when the chat is deleted.
+ * @param {string} [version] Version shown when choosing the file
+ * @returns {Promise<boolean|void>} False on a failed deletion.
  */
-export async function deleteCharacterChatByName(characterId, fileName) {
+export async function deleteCharacterChatByName(characterId, fileName, version = getChatVersion(characters[characterId]?.avatar, fileName)) {
     // Make sure all the data is loaded.
     await unshallowCharacter(characterId);
 
@@ -1447,12 +1543,14 @@ export async function deleteCharacterChatByName(characterId, fileName) {
         body: JSON.stringify({
             chatfile: `${fileName}.jsonl`,
             avatar_url: character.avatar,
+            version,
         }),
     });
 
     if (!response.ok) {
+        if (response.status === 409) toastr.warning('聊天版本已变化，未删除。请刷新列表后再确认。');
         console.error('Failed to delete chat for character.');
-        return;
+        return false;
     }
 
     if (fileName === character.chat) {
@@ -1517,8 +1615,9 @@ export async function showMoreMessages(messagesToLoad = null) {
 
     const firstId = clamp(messageId - count, 0, Infinity);
     const messageElements = [];
+    const promptIds = getBatchPromptIds(messageId - firstId);
     chat.slice(firstId, messageId).forEach((message, id) => {
-        messageElements.push(updateMessageElement(message, { messageId: firstId + id }));
+        messageElements.push(updateMessageElement(message, { messageId: firstId + id, promptIds }));
     });
     // This could be faster: https://developer.mozilla.org/en-US/docs/Web/API/Element/insertAdjacentElement
     // Fallback to chatElement if the button isn't where it's expected to be.
@@ -1577,9 +1676,10 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
     const messages = targetChat.slice(startIndex);
 
     if (messages.length > 0) {
+        const promptIds = getBatchPromptIds(messages.length);
         const newMessageElements = messages.map((message, offset) => {
             const i = startIndex + offset;
-            const messageElement = updateMessageElement(message, { messageId: i });
+            const messageElement = updateMessageElement(message, { messageId: i, promptIds });
 
             return messageElement[0];
         });
@@ -1654,6 +1754,15 @@ export function cancelDebouncedChatSave() {
  */
 export async function clearChat({ clearData = false } = {}) {
     chatLoadGeneration++;
+    if (clearData) loadedChat = undefined;
+    resetChatView();
+    await saveItemizedPrompts();
+    await loadItemizedPrompts(null);
+
+    if (clearData) chat.length = 0;
+}
+
+function resetChatView() {
     cancelDebouncedChatSave();
     cancelDebouncedMetadataSave();
     closeMessageEditor();
@@ -1667,11 +1776,6 @@ export async function clearChat({ clearData = false } = {}) {
         console.debug('saw avatars to remove');
         $('.zoomed_avatar[forChar]').remove();
     } else { console.debug('saw no avatars'); }
-
-    await saveItemizedPrompts();
-    await loadItemizedPrompts(null);
-
-    if (clearData) chat.length = 0;
 }
 
 export async function deleteLastMessage() {
@@ -1778,6 +1882,9 @@ export const reloadCurrentChat = reloadChatMutex.update.bind(reloadChatMutex);
  * @returns {Promise<void>} A promise that resolves when the chat is reloaded.
  */
 export async function reloadCurrentChatUnsafe() {
+    // Several commands and extensions reload unconditionally after saving.
+    // Leave a rejected edit in place until the user explicitly opens a chat.
+    if (hasChatSaveConflict()) return;
     preserveNeutralChat();
     await clearChat({ clearData: true });
 
@@ -2589,21 +2696,29 @@ export function addCopyToCodeBlocks(messageElement) {
     }
 }
 
+// Only share the lookup within one synchronous render. Edits, deletes and
+// reordering can all change prompt IDs before the next batch.
+function getBatchPromptIds(count) {
+    if (count < 16 || !Array.isArray(itemizedPrompts) || itemizedPrompts.length < 64) return;
+    const ids = new Set();
+    for (const prompt of itemizedPrompts) ids.add(Number(prompt.mesId));
+    return ids;
+}
+
 /**
  * Shows or hides the Prompt display button
  * @param {ChatMessage} message Message object
  * @param {object} options Options
  * @param {number} [options.messageId] Message ID
  * @param {JQuery<HTMLElement>} [options.messageElement] Message element
+ * @param {Set<number>} [options.promptIds] Prompt IDs for this render batch
  * @return {void}
  */
-function updateMessageItemizedPromptButton(message, { messageId = chat.indexOf(message), messageElement = chatElement.find(`.mes[mesid="${messageId}"]`) }) {
-    //if we have itemized messages, and the array isn't null..
-    if (!message.is_user && Array.isArray(itemizedPrompts) && itemizedPrompts.length > 0) {
-        const itemizedPrompt = itemizedPrompts.find(x => Number(x.mesId) === Number(messageId));
-        if (itemizedPrompt) {
-            messageElement.find('.mes_prompt').show();
-        }
+function updateMessageItemizedPromptButton(message, { messageId = chat.indexOf(message), messageElement = chatElement.find(`.mes[mesid="${messageId}"]`), promptIds }) {
+    if (message.is_user || !Array.isArray(itemizedPrompts) || !itemizedPrompts.length) return;
+    const id = Number(messageId);
+    if (promptIds ? promptIds.has(id) : itemizedPrompts.some(x => Number(x.mesId) === id)) {
+        messageElement.find('.mes_prompt').show();
     }
 }
 
@@ -2707,9 +2822,10 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
  * @param {number} [options.messageId=chat.length - 1] Force the message ID
  * @param {JQuery<HTMLElement>} [options.messageElement=messageTemplate.clone()] This message element will be updated with the ChatMessage object.
  * @param {SCROLL_BEHAVIOR} [options.adjustMediaScroll=SCROLL_BEHAVIOR.NONE] Scroll behavior option passed to appendMediaToMessage.
+ * @param {Set<number>} [options.promptIds] Prompt IDs for this render batch
  * @returns {JQuery<HTMLElement>} Rendered HTMLElement.
  */
-export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE } = {}) {
+export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, promptIds } = {}) {
     let avatarImg = getThumbnailUrl('persona', user_avatar);
 
     //for non-user messages
@@ -2779,7 +2895,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
         messageElement.addClass('toolCall');
     }
 
-    updateMessageItemizedPromptButton(mes, { messageId, messageElement });
+    updateMessageItemizedPromptButton(mes, { messageId, messageElement, promptIds });
 
     messageElement.find('.avatar img').on('error', function () {
         $(this).hide();
@@ -3738,7 +3854,7 @@ class StreamingProcessor {
     // A token listener or another asynchronous step may switch chats or swipes.
     // Never write the previous stream into a replacement at the same index.
     checkTarget() {
-        if (getCurrentChatId() === this.chatId && (this.type === 'impersonate'
+        if ((!this.ownsPrompt || this.ownsPrompt()) && getCurrentChatId() === this.chatId && (this.type === 'impersonate'
             || (this.message && chat[this.messageId] === this.message && this.message.swipe_id === this.swipeId))) return true;
         if (!this.isStopped) {
             this.isStopped = true;
@@ -3752,6 +3868,10 @@ class StreamingProcessor {
         if (!this.checkTarget()) return;
         const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
+        if (this.backgroundId && this.draftFrame !== undefined && JSON.stringify(this.message) !== this.draftFrame) {
+            // A live editor or extension changed the draft between frames.
+            throw new Error('Streaming draft changed');
+        }
 
         if (!isImpersonate && !isContinue && Array.isArray(this.swipes) && this.swipes.length > 0) {
             for (let i = 0; i < this.swipes.length; i++) {
@@ -3819,6 +3939,7 @@ class StreamingProcessor {
                 this.message.swipes[this.swipeId] = processedText;
             }
 
+            if (this.backgroundId && !isFinal) this.draftFrame = JSON.stringify(this.message);
             const formattedText = messageFormatting(
                 processedText,
                 chat[messageId].name,
@@ -3867,6 +3988,7 @@ class StreamingProcessor {
         }
         const messageElement = chatElement.find(`.mes[mesid="${messageId}"]`);
         const message = chat[messageId];
+        if (message.extra) delete message.extra.generation_incomplete;
         addCopyToCodeBlocks(messageElement);
 
         await this.reasoningHandler.finish(messageId);
@@ -3874,6 +3996,8 @@ class StreamingProcessor {
 
         if (Array.isArray(this.swipes) && this.swipes.length > 0) {
             const swipeInfoExtra = structuredClone(message.extra ?? {});
+            delete swipeInfoExtra.background_id;
+            delete swipeInfoExtra.background_draft;
             delete swipeInfoExtra.token_count;
             delete swipeInfoExtra.reasoning;
             delete swipeInfoExtra.reasoning_duration;
@@ -3912,15 +4036,25 @@ class StreamingProcessor {
     }
 
     async onFinishStreaming(messageId, text) {
-        await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: true });
-        if (this.isStopped || getCurrentChatId() !== this.chatId || (this.message && chat[messageId] !== this.message)) return;
+        if (this.backgroundId && this.message && !this.abortController.signal.aborted && this.checkTarget()) {
+            if (JSON.stringify(this.message) !== this.draftFrame) {
+                await this.onErrorStreaming();
+                this.onInterrupted?.();
+                return;
+            }
+            this.message.extra.background_id = this.backgroundId;
+            this.draftFrame = undefined;
+        }
+        await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: false });
+        if (this.isStopped || !this.checkTarget()) return;
+        await saveGenerationResult(this.message);
+        if (!this.checkTarget()) return;
+        this.markUIGenStopped();
 
         const isAborted = this.abortController.signal.aborted;
         if (!isAborted && power_user.auto_swipe && generatedTextFiltered(text)) {
             return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
         }
-        await saveChatConditional();
-
         playMessageSound();
     }
 
@@ -3928,20 +4062,31 @@ class StreamingProcessor {
         if (!this.checkTarget()) return;
         this.abortController.abort();
         this.isStopped = true;
+        const edited = this.backgroundId && this.draftFrame !== JSON.stringify(this.message);
+        if (this.backgroundId) {
+            (this.message.extra ??= {}).background_draft = this.backgroundId;
+            this.draftFrame = undefined;
+        }
         this.toolCalls = [];
         try {
             // The latest received text may still be waiting for the next FPS tick.
-            if (this.result) await this.onProgressStreaming(this.messageId, this.continueMessage + this.result, true);
+            if (!edited && this.result) await this.onProgressStreaming(this.messageId, this.continueMessage + this.result, true);
         } catch (error) {
             console.error('Could not render partial stream', error);
         } finally {
-            if (this.type !== 'impersonate' && this.checkTarget()) syncMesToSwipe(this.messageId);
+            if (this.type !== 'impersonate' && this.checkTarget()) {
+                if (!edited) syncMesToSwipe(this.messageId);
+                // Take the snapshot before unlocking the editor or notifying plugins.
+                const session = this.backgroundId && loadedChat;
+                if (session && !edited && this.ownsPrompt?.() && this.message === chat.at(-1) && getChatVersion()
+                    && chatSnapshot(chat.slice(0, -1), chat_metadata) === (session.progressBaseline ?? session.baseline)) {
+                    session.interruptedDraft = { id: this.backgroundId, message: this.message, version: session.version, baseline: chatSnapshot(chat, chat_metadata) };
+                }
+            }
             this.markUIGenStopped();
         }
-        if (this.checkTarget() && !['swipe', 'impersonate', 'continue'].includes(this.type)) {
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            if (this.checkTarget()) await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
-        }
+        // Keep the draft visible without emitting completion events. A later
+        // metadata save must not turn it into a confirmed model response.
     }
 
     onStopStreaming() {
@@ -3967,7 +4112,11 @@ class StreamingProcessor {
         }
         this.message = chat[this.messageId];
         this.swipeId = this.message?.swipe_id;
+        if (this.backgroundId) this.draftFrame = JSON.stringify(this.message);
         if (!this.checkTarget()) return this.result;
+        if (!this.backgroundId && this.type !== 'impersonate') {
+            (this.message.extra ??= {}).generation_incomplete = true;
+        }
         if (this.messageDom) {
             await delay(1); // delay for message to be rendered
             scrollLock = false;
@@ -4006,13 +4155,17 @@ class StreamingProcessor {
                 if (!this.checkTarget() || this.abortController.signal.aborted) return this.result;
                 await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
             }
+            if (this.toolCalls?.length) ToolManager.assertCompleteToolCalls(this.toolCalls);
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
             console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
         } catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 console.error(err);
+                this.interrupted = true;
+                unknownGeneration();
                 await this.onErrorStreaming();
+                this.onInterrupted?.();
             }
             return this.result;
         }
@@ -4188,7 +4341,7 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
             data = await sendOpenAIRequest('quiet', generateData, abortController.signal, { jsonSchema });
         } else {
             const generateUrl = getGenerateUrl(api);
-            const response = await fetch(generateUrl, {
+            const response = await fetchGeneration(generateUrl, {
                 method: 'POST',
                 headers: getRequestHeaders(),
                 cache: 'no-cache',
@@ -4378,6 +4531,7 @@ function removeLastMessage() {
  *
  * @typedef {object} GenerateOptions
  * @property {boolean} [automatic_trigger] If the generation was triggered automatically (e.g. group auto mode).
+ * @property {string} [groupInput] Manual input captured for the first group member.
  * @property {boolean} [force_name2] If a char name should be forced to add to the prompt's last line (Text Completion, non-Instruct only).
  * @property {string} [quiet_prompt] A system instruction to use for the quiet prompt.
  * @property {boolean} [quietToLoud] Whether the system instruction should be sent in background (quiet) or a foreground (loud) mode.
@@ -4390,6 +4544,162 @@ function removeLastMessage() {
  * @property {JsonSchema} [jsonSchema] JSON schema to use for the structured generation. Usually requires a special instruction.
  */
 
+class GenerationTargetError extends Error {
+    name = 'GenerationTargetError';
+}
+
+function captureDispatchChat() {
+    // Capture BEFORE async prompt hooks, not when the adapter finally calls fetch.
+    // Only this load's acknowledged metadata saves may advance the pinned version.
+    const session = loadedChat;
+    const saveFailure = session?.saveFailure;
+    const integrity = chat_metadata.integrity;
+    // Re-serialize across awaits: plugins can mutate earlier rows in place.
+    // Avoid hashing every ordinary prompt three times; bound retained text.
+    function messageKey() {
+        // ST-Prompt-Template initializes per-swipe variables during prompt hooks.
+        // Separate only top-level bookkeeping from content, never nested payloads,
+        // selected swipe, tool calls, attachments or message text.
+        const variables = [];
+        // Ordinary chats need no intermediate array. Copy only on the first
+        // projected row, and never reuse a projection across an await.
+        let projected;
+        for (let index = 0; index < chat.length; index++) {
+            const row = chat[index];
+            if (!row || (!Object.hasOwn(row, 'variables') && !Object.hasOwn(row, 'variables_initialized'))) continue;
+            projected ??= chat.slice();
+            variables.push([index, row.variables, row.variables_initialized]);
+            projected[index] = { ...row, variables: undefined, variables_initialized: undefined };
+        }
+        const rows = JSON.stringify(projected ?? chat);
+        const key = text => text.length <= 512 * 1024 ? text : sha256(text);
+        return { rows: key(rows), variables: key(JSON.stringify(variables)) };
+    }
+    // Only compare persisted JSON values. Object insertion order can change
+    // when extensions rebuild metadata, but array order is significant.
+    function metadataKey(value) {
+        return JSON.stringify({ ...value, integrity: undefined, lastInContextMessageId: undefined, timedWorldInfo: undefined });
+    }
+    function orderedMetadata(text) {
+        return JSON.stringify(JSON.parse(text), (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+    }
+    let acknowledgedMetadata;
+    let messages = messageKey();
+    const last = chat.at(-1);
+    let version = getChatVersion();
+    function reject(reason) {
+        throw { error: { message: '未发送生成请求：' + reason + '。请保留草稿并重新打开聊天核对。' } };
+    }
+    function check(headers = undefined, strict = false) {
+        const next = getChatVersion();
+        if (!version || !next || session !== loadedChat) reject('聊天版本不可用');
+        // A late ACK may unblock a future turn, never resurrect this one.
+        if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
+        if (session.saveFailure !== saveFailure) throw ChatSaveDeadline.refusal(session.saveFailure.code);
+        if (headers && session.pending) reject('仍有保存尚未完成');
+        if (hasChatSaveConflict()) reject('保存冲突或回执尚未确认');
+        if (integrity !== chat_metadata.integrity || last !== chat.at(-1)) reject('当前消息或聊天标识已改变');
+        const current = strict || headers || next !== version ? messageKey() : messages;
+        if (messages.rows !== current.rows) reject('提示词准备期间消息内容已改变');
+        if (messages.variables !== current.variables && next === version) reject('楼层变量变更尚未确认保存');
+        if (next !== version) {
+            if (session.integrity !== integrity) reject('保存回执的聊天标识不一致');
+            // Prompt assembly updates these two fields after a plugin has saved.
+            // Reconstruct the acknowledged snapshot without marking local changes clean.
+            const saved = session.savedMetadata && JSON.parse(session.savedMetadata);
+            if (session.baseline !== chatSnapshot(chat, saved || chat_metadata)) reject('保存回执与当前消息或楼层变量不一致');
+            acknowledgedMetadata = saved && metadataKey(saved);
+        }
+        // dispatchHeaders can consume the ACK before the adapter yields.
+        // Recheck that same immutable metadata at the final dispatch boundary.
+        if (acknowledgedMetadata && (strict || headers || next !== version)) {
+            const currentMetadata = metadataKey(chat_metadata);
+            if (acknowledgedMetadata !== currentMetadata && orderedMetadata(acknowledgedMetadata) !== orderedMetadata(currentMetadata)) {
+                reject('聊天变量或其他元数据尚未确认保存');
+            }
+        }
+        if (headers) {
+            const intent = JSON.parse(decodeURIComponent(headers['X-ST-Generation']));
+            const encoded = headers['X-ST-Background'];
+            const meta = encoded && JSON.parse(decodeURIComponent(encoded));
+            const matches = data => data.avatar === session.avatar && data.file === session.fileName && data.version === version;
+            if (intent.mode !== 'chat' || !matches(intent) || (meta && (!matches(meta) || meta.integrity !== integrity))
+                || ((meta?.runtime || check.ownsRuntime) && (!meta || !check.ownsRuntime?.(meta)))) {
+                reject('请求所属聊天或版本不一致');
+            }
+            if (next !== version) {
+                headers['X-ST-Generation'] = encodeURIComponent(JSON.stringify({ ...intent, version: next }));
+                if (meta) headers['X-ST-Background'] = encodeURIComponent(JSON.stringify({ ...meta, version: next }));
+            }
+        }
+        messages = current;
+        version = next;
+        return version;
+    }
+
+    // Only the active WebSearch module receives this one-shot capability. Build
+    // the exact patch here; never accept a replacement extra from an interceptor.
+    const searchTarget = chat.findLast(row => row.is_user && !row.is_system);
+    const sources = new WeakMap();
+    check.rememberPrompt = (prompt, message) => sources.set(prompt, message);
+    check.attachPrompt = (prompt, message, ...args) => {
+        if (message !== sources.get(prompt)) reject('搜索附件来源不匹配');
+        return check.attachWebSearch(message, ...args);
+    };
+    let used = false;
+    check.attachWebSearch = async (message, query, images, upload) => {
+        const original = check(undefined, true);
+        if (used || session.pending || hasUnconfirmedGeneration() || message !== searchTarget || !message?.is_user || message.is_system
+            || message !== chat.findLast(row => row.is_user && !row.is_system)
+            || typeof query !== 'string' || !query.trim() || !Array.isArray(images) || (!images.length && !upload)) reject('搜索附件目标已改变');
+        used = true;
+        const extra = message.extra ?? {};
+        if (typeof extra !== 'object' || Array.isArray(extra)) reject('消息附件格式错误');
+        const patch = {};
+        const occupied = key => key in extra && (!Array.isArray(extra[key]) || extra[key].length);
+        if (images.length) {
+            const local = /^\/user\/images\/(?:(?!\.{1,2}\/)[^/\\%?#\x00-\x1f]+\/)?search-result-\d+\.(?:png|jpe?g|gif|webp|avif|bmp)$/i;
+            if (occupied('media') || Object.getOwnPropertyDescriptor(extra, 'image')?.value || extra.image_swipes?.length
+                || (extra.media_index != null && extra.media_index !== 0) || (extra.media_display != null && extra.media_display !== 'gallery')
+                || extra.inline_image === false || images.some(url => typeof url !== 'string' || !local.test(url))) reject('搜索图片不匹配');
+            patch.media = images.map(url => ({ url, type: 'image', title: query }));
+            Object.assign(patch, { media_index: 0, media_display: 'gallery', inline_image: true });
+        }
+        if (upload) {
+            const { file, fileContent } = upload;
+            const prefix = `websearch - ${query} - `;
+            if (occupied('files') || Object.getOwnPropertyDescriptor(extra, 'file')?.value || extra.fileLength != null
+                || typeof fileContent !== 'string' || !fileContent || file?.size !== fileContent.length || Object.keys(file).some(key => !['name', 'size', 'url'].includes(key))
+                || typeof file.name !== 'string' || !file.name.startsWith(prefix) || !/^\d+\.txt$/.test(file.name.slice(prefix.length))
+                || typeof file.url !== 'string' || !/^\/user\/files\/\d+_\d+\.txt$/.test(file.url) || !file.url.endsWith(`_${getStringHash(file.name)}.txt`)) reject('搜索文件不匹配');
+            patch.files = [{ name: file.name, url: file.url, size: file.size }];
+            patch.fileLength = file.size + 2; // appendFileContent's two separating newlines
+        }
+        message.extra = Object.assign(Object.defineProperties({}, Object.getOwnPropertyDescriptors(extra)), patch);
+        const expected = messageKey();
+        if (await saveChat({ throwOnFailure: true, signal: AbortSignal.timeout(30000) }) !== true || getChatVersion() === original
+            || session.baseline !== chatSnapshot(chat, chat_metadata)) reject('搜索附件保存未确认');
+        messages = expected;
+        check(undefined, true);
+        return message.extra;
+    };
+    return check;
+}
+
+// Capture before any plugin event. A load of the same file also replaces the
+// destination. Acknowledged saves may advance its version without replacing it.
+function captureGenerationTarget() {
+    const load = chatLoadGeneration;
+    const session = loadedChat;
+    const id = getCurrentChatId();
+    const character = this_chid;
+    const avatar = characters[character]?.avatar;
+    const group = selected_group && captureGroupSession();
+    return () => load === chatLoadGeneration && session === loadedChat && id === getCurrentChatId()
+        && character === this_chid && avatar === characters[this_chid]?.avatar && (group ? group() : !selected_group);
+}
+
 /**
  * MARK:Generate()
  * Runs a generation using the current chat context.
@@ -4398,7 +4708,27 @@ function removeLastMessage() {
  * @param {boolean} dryRun Whether to actually generate a message or just assemble the prompt
  * @returns {Promise<any>} Returns a promise that resolves when the text is done generating.
  */
-export async function Generate(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0 } = {}, dryRun = false) {
+export async function Generate(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, groupInput } = {}, dryRun = false) {
+    // A group batch owns only the input present at the original manual send.
+    // Later members, automatic cycles and tool recursion never claim a fresh draft.
+    if (selected_group && !is_group_generating && !dryRun) groupInput = automatic_trigger ? '' : String($('#send_textarea').val());
+    if (!dryRun && type !== 'quiet' && chat.some(message => unknownTurns.has(message))) {
+        unknownGeneration();
+        unblockGeneration(type);
+        throw new Error('Unconfirmed generation');
+    }
+    const saveSession = !dryRun && type !== 'quiet' && ChatSaveDeadline.current();
+    if (!dryRun && type !== 'quiet' && (saveSession?.loading || saveSession?.saveUnknown || chat.some(message => unconfirmedMessages.has(message)))) {
+        generationNotice(saveSession?.loading ? '群聊尚未加载成功。请保留草稿并重新打开聊天核对。' : '上一条消息的保存结果未知，已暂停生成。请先保留草稿，重新打开聊天核对，勿重复发送。');
+        unblockGeneration(type);
+        throw new UserMessageSaveError();
+    }
+    if (!dryRun && !depth && type === 'normal' && backgroundPending()) {
+        toastr.warning('请先等待后台生成结束，或停止当前后台任务。');
+        unblockGeneration(type);
+        return;
+    }
+    const ownsInput = captureGenerationTarget();
     console.log('Generate entered');
     setGenerationProgress(0);
     generation_started = new Date();
@@ -4418,8 +4748,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
     const isImpersonate = type == 'impersonate';
 
-    if (!(dryRun || depth || type == 'regenerate' || type == 'swipe' || type == 'quiet')) {
-        const interruptedByCommand = await processCommands(String($('#send_textarea').val()));
+    if (!(dryRun || depth || automatic_trigger || (selected_group && is_group_generating) || type == 'regenerate' || type == 'swipe' || type == 'quiet')) {
+        const interruptedByCommand = await processCommands(groupInput ?? String($('#send_textarea').val()));
 
         if (interruptedByCommand) {
             //$("#send_textarea").val('')[0].dispatchEvent(new Event('input', { bubbles:true }));
@@ -4444,12 +4774,15 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
     if (!dryRun) {
         // Ping server to make sure it is still alive
-        const pingResult = await pingServer();
-
+        const pingResult = await pingServer(true);
+        if (!ownsInput()) {
+            generationNotice('聊天已切换，未请求模型。请核对原聊天和草稿。');
+            unblockGeneration(type);
+            throw new GenerationTargetError();
+        }
         if (!pingResult) {
             unblockGeneration(type);
-            toastr.error(t`Verify that the server is running and accessible.`, t`ST Server cannot be reached`);
-            throw new Error('Server unreachable');
+            throw new Error('Generation unavailable');
         }
 
         // Hide swipes if not in a dry run.
@@ -4461,7 +4794,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     if (selected_group && !is_group_generating) {
         if (!dryRun) {
             // Returns the promise that generateGroupWrapper returns; resolves when generation is done
-            return generateGroupWrapper(false, type, { quiet_prompt, force_chid, signal: abortController.signal, quietImage, jsonSchema });
+            return generateGroupWrapper(Boolean(automatic_trigger), type, { quiet_prompt, force_chid, signal: abortController.signal, quietImage, jsonSchema, groupInput });
         }
 
         const characterIndexMap = new Map(characters.map((char, index) => [char.avatar, index]));
@@ -4509,8 +4842,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     let textareaText;
     if (type !== 'regenerate' && type !== 'swipe' && type !== 'quiet' && !isImpersonate && !dryRun && !depth) {
         is_send_press = true;
-        textareaText = String($('#send_textarea').val());
-        $('#send_textarea').val('')[0].dispatchEvent(new Event('input', { bubbles: true }));
+        textareaText = automatic_trigger ? '' : groupInput ?? String($('#send_textarea').val());
+        if (!automatic_trigger && (groupInput === undefined || (textareaText && $('#send_textarea').val() === textareaText))) {
+            $('#send_textarea').val('')[0].dispatchEvent(new Event('input', { bubbles: true }));
+        }
     } else {
         textareaText = '';
         if (chat.length && lastMessage.is_user) {
@@ -4555,17 +4890,32 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         'quiet',
         'continue',
     ];
-    //for normal messages sent from user..
-    if ((textareaText != '' || (hasPendingFileAttachment() && !noAttachTypes.includes(type))) && !automatic_trigger && type !== 'quiet' && !dryRun && !depth) {
-        // If user message contains no text other than bias - send as a system message
-        if (messageBias && !removeMacros(textareaText)) {
-            sendSystemMessage(system_message_types.GENERIC, ' ', { bias: messageBias });
-        } else {
-            await sendMessageAsUser(textareaText, messageBias);
+    try {
+        if (!dryRun && !ownsInput()) throw new UserMessageSaveError();
+        if ((textareaText != '' || (hasPendingFileAttachment() && !noAttachTypes.includes(type))) && !automatic_trigger && type !== 'quiet' && !dryRun && !depth) {
+            if (messageBias && !removeMacros(textareaText)) {
+                sendSystemMessage(system_message_types.GENERIC, ' ', { bias: messageBias });
+                await saveUserMessage(chat.at(-1));
+            } else {
+                await sendMessageAsUser(textareaText, messageBias);
+            }
+        } else if (textareaText == '' && !automatic_trigger && !dryRun && [undefined, 'normal'].includes(type) && main_api == 'openai' && oai_settings.send_if_empty.trim().length > 0 && !depth) {
+            await sendMessageAsUser(oai_settings.send_if_empty.trim(), messageBias);
         }
-    } else if (textareaText == '' && !automatic_trigger && !dryRun && [undefined, 'normal'].includes(type) && main_api == 'openai' && oai_settings.send_if_empty.trim().length > 0 && !depth) {
-        // Use send_if_empty if set and the user message is empty. Only when sending messages normally
-        await sendMessageAsUser(oai_settings.send_if_empty.trim(), messageBias);
+        // MESSAGE_SENT and USER_MESSAGE_RENDERED can both switch the chat.
+        if (!dryRun && !ownsInput()) throw new UserMessageSaveError();
+    } catch (error) {
+        const box = document.getElementById('send_textarea');
+        if (textareaText && ownsInput() && box && !box.value) {
+            box.value = textareaText;
+            box.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const reason = error.cause?.code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入' : error.cause?.code === 'save_result_unknown' ? '消息已提交，保存结果未知' : '消息保存失败或回执未知';
+        generationNotice(ownsInput() ? `${reason}，未请求模型。请保留草稿，重新打开聊天核对，勿重复发送。`
+            : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。', textareaText);
+        unblockGeneration(type);
+        showSwipeButtons();
+        throw error;
     }
 
     let {
@@ -4602,6 +4952,31 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     }
 
     // Collect messages with usable content
+    const generationController = abortController;
+    const group = selected_group;
+    const groupSave = group && ChatSaveDeadline.current();
+    const groupFailure = groupSave?.saveFailure;
+    const single = !group && type !== 'quiet' && !isImpersonate && characters[this_chid]?.chat;
+    const checkChat = single && !dryRun && captureDispatchChat();
+    const backgroundTurn = !dryRun && type === 'normal' && !depth ? captureBackgroundTurn(checkChat) : null;
+    function assertTarget() {
+        if (!ownsInput()) throw new GenerationTargetError();
+    }
+    function assertDispatch(headers) {
+        assertTarget();
+        if (groupSave?.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
+        if (groupSave?.saveFailure !== groupFailure) throw ChatSaveDeadline.refusal(groupSave.saveFailure.code);
+        if (groupSave?.pending) throw ChatSaveDeadline.refusal('save_wait_timeout');
+        if (single && hasUnconfirmedGeneration()) throw { error: { message: '未发送生成请求：上一轮回执未知，请重新打开聊天核对，勿重复发送。' } };
+        if (single) checkChat(headers);
+    }
+    function dispatchHeaders() {
+        assertTarget();
+        const intent = single
+            ? { mode: 'chat', avatar: characters[this_chid].avatar, file: single, version: checkChat() }
+            : { mode: group ? 'group' : 'aux' };
+        return { 'X-ST-Generation': generationIntent(intent) };
+    }
     const canUseTools = ToolManager.isToolCallingSupported();
     const canPerformToolCalls = !dryRun && ToolManager.canPerformToolCalls(type) && depth < ToolManager.RECURSE_LIMIT;
     let coreChat = chat.filter(x => !x.is_system || (canUseTools && Array.isArray(x.extra?.tool_invocations)));
@@ -4632,11 +5007,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             regexedMessage = `${regexedMessage}\n\n${titles.join('\n\n')}`;
         }
 
-        return {
-            ...chatItem,
-            mes: regexedMessage,
-            index,
-        };
+        const prompt = { ...chatItem, mes: regexedMessage, index };
+        if (checkChat && chatItem.is_user) checkChat.rememberPrompt(prompt, chatItem);
+        return prompt;
     }));
 
     const promptReasoning = new PromptReasoning();
@@ -4672,7 +5045,12 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
     if (!dryRun) {
         console.debug('Running extension interceptors');
-        const aborted = await runGenerationInterceptors(coreChat, this_max_context, type);
+        const attach = checkChat && ((prompt, message, ...args) => {
+            assertTarget();
+            if (generationController !== abortController || generationController.signal.aborted) throw new GenerationTargetError();
+            return checkChat.attachPrompt(prompt, message, ...args);
+        });
+        const aborted = await runGenerationInterceptors(coreChat, this_max_context, type, attach);
 
         if (aborted) {
             console.debug('Generation aborted by extension interceptors');
@@ -5058,7 +5436,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     arrMes = newArrMes;
     injectedIndices = newInjectedIndices;
 
-    if (main_api !== 'openai') {
+    // A prompt-manager preview can start on OpenAI and finish after an API
+    // switch, while the real input is being saved. Only live turns own the
+    // context marker and its persisted lastInContextMessageId.
+    if (!dryRun && main_api !== 'openai') {
         setInContextMessages(arrMes.length - injectedIndices.length, type);
     }
 
@@ -5429,6 +5810,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         return Promise.resolve();
     }
 
+    let background;
+    let receivedResponse = false;
+    let ownerProcessor;
+
     /**
      * Saves itemized prompt bits and calls streaming or non-streaming generation API.
      * @returns {Promise<void|*|Awaited<*>|String|{fromStream}|string|undefined|Object>}
@@ -5479,6 +5864,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             examplesCount: main_api !== 'openai' ? (pinExmString ? mesExamplesArray.length : count_exm_add) : oaiMessageExamples.length,
         };
 
+        assertTarget();
         //console.log(additionalPromptStuff);
         const itemizedIndex = itemizedPrompts.findIndex((item) => item.mesId === additionalPromptStuff.mesId);
 
@@ -5491,6 +5877,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
         console.debug(`pushed prompt bits to itemizedPrompts array. Length is now: ${itemizedPrompts.length}`);
 
+        if (backgroundTurn && generationController !== abortController) return;
+        const headers = dispatchHeaders();
         if (isStreamingEnabled() && type !== 'quiet') {
             continue_mag = promptReasoning.removePrefix(continue_mag);
             const processor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
@@ -5500,11 +5888,31 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 streamingProcessor.firstMessageText = '';
             }
 
-            processor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
+            ownerProcessor = processor;
+            background = beginBackground(type, depth, jsonSchema, processor.abortController.signal, backgroundTurn);
+            processor.ownsPrompt = () => ownsInput() && (!background || background.ownsPrompt());
+            if (background) {
+                processor.backgroundId = background.id;
+                processor.onInterrupted = () => interruptedBackground(background.id);
+            }
+            processor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch });
+            receivedResponse = true;
+            assertTarget();
             if (streamingProcessor !== processor) return;
+            if (background && !background.ownsTurn()) {
+                processor.onStopStreaming();
+                streamingProcessor = null;
+                unblockGeneration(type);
+                return;
+            }
 
             hideSwipeButtons();
             let getMessage = await processor.generate();
+            assertTarget();
+            if (processor.interrupted) {
+                if (streamingProcessor === processor) streamingProcessor = null;
+                throw new Error('Generation stream interrupted');
+            }
             if (streamingProcessor !== processor) return;
             if (processor.isStopped || !processor.checkTarget()) {
                 streamingProcessor = null;
@@ -5531,9 +5939,11 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 if (hasToolCalls && !shouldDeleteMessage) {
                     await streamingProcessor.finalizeIntermediaryMessage(streamingProcessor.messageId, getMessage, { unlockUI: false });
                 }
+                assertTarget();
                 const invocationResult = await ToolManager.invokeFunctionTools(streamingProcessor.toolCalls, {
-                    reasoningText: streamingProcessor.reasoningHandler.reasoning,
+                    reasoningText: streamingProcessor.reasoningHandler.reasoning, assertTarget,
                 });
+                assertTarget();
                 const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
                 if (hasToolCalls) {
                     if (shouldStopGeneration) {
@@ -5547,7 +5957,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
                     streamingProcessor = null;
                     depth = depth + 1;
-                    await ToolManager.saveFunctionToolInvocations(invocationResult.invocations);
+                    await ToolManager.saveFunctionToolInvocations(invocationResult.invocations, assertTarget, background?.id);
+                    assertTarget();
                     return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth }, dryRun);
                 }
             }
@@ -5555,18 +5966,43 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             if (isStreamFinished) {
                 await processor.onFinishStreaming(processor.messageId, getMessage);
                 if (streamingProcessor === processor) streamingProcessor = null;
-                if (!processor.abortController.signal.aborted && getCurrentChatId() === processor.chatId) triggerAutoContinue(messageChunk, isImpersonate);
+                if (!processor.abortController.signal.aborted && ownsInput()) triggerAutoContinue(messageChunk, isImpersonate);
                 return Object.defineProperties(new String(getMessage), {
                     'messageChunk': { value: messageChunk },
                     'fromStream': { value: true },
                 });
             }
         } else {
-            return await sendGenerationRequest(type, generate_data, { jsonSchema });
+            background = beginBackground(type, depth, jsonSchema, generationController.signal, backgroundTurn);
+            const data = await sendGenerationRequest(type, generate_data, { jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch });
+            receivedResponse = true;
+            return data;
         }
     }
 
-    return finishGenerating().then(onSuccess, onError);
+    return finishGenerating().then(onSuccess, onError).catch(error => {
+        if (error instanceof GenerationSaveError) {
+            if (ownerProcessor && streamingProcessor === ownerProcessor) streamingProcessor = null;
+            if (generationController === abortController && !streamingProcessor) unblockGeneration(type);
+        }
+        if (error instanceof GenerationTargetError) {
+            // Leave a paid job with its original server-side owner. Never
+            // re-submit it, or detach a different generation from the new chat.
+            if (background) {
+                if (receivedResponse) void background.detach().catch(unknownGeneration);
+                finishBackground(background.id);
+            }
+            const notice = receivedResponse ? '聊天已切换，已停止本页写回。请核对原聊天、草稿和用量，勿重复发送。'
+                : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。';
+            generationNotice(notice, textareaText);
+            if (ownerProcessor && streamingProcessor === ownerProcessor) {
+                ownerProcessor.onStopStreaming();
+                streamingProcessor = null;
+            }
+            if (generationController === abortController && !streamingProcessor) unblockGeneration(type);
+        }
+        throw error;
+    });
 
     /**
      * Handles the successful response from the generation API.
@@ -5580,16 +6016,24 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         if (data?.fromStream) {
             return data;
         }
+        assertTarget();
+        if (background && !background.ownsTurn()) {
+            if (generationController === abortController && !streamingProcessor) unblockGeneration(type);
+            return;
+        }
 
         let messageChunk = '';
 
         // if an error was returned in data (textgenwebui), show it and throw it
         if (data.error) {
+            if (type !== 'quiet' && chat.length) unknownTurns.add(chat.at(-1));
             unblockGeneration(type);
 
             if (data?.response) {
                 toastr.error(data.response, t`API Error`, { preventDuplicates: true });
             }
+            if (textareaText) generationNotice('生成结果未知，请先核对聊天和费用，勿重复发送。', textareaText);
+            else unknownGeneration();
             throw new Error(data?.response);
         }
 
@@ -5639,17 +6083,23 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         if (isImpersonate) {
             $('#send_textarea').val(getMessage)[0].dispatchEvent(new Event('input', { bubbles: true }));
             await eventSource.emit(event_types.IMPERSONATE_READY, getMessage);
+            assertTarget();
         } else if (type == 'quiet') {
             unblockGeneration(type);
             return getMessage;
         } else {
             // Without streaming we'll be having a full message on continuation. Treat it as a last chunk.
             if (originalType !== 'continue') {
-                ({ type, getMessage } = await saveReply({ type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature }));
+                ({ type, getMessage } = await saveReply({ type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature, backgroundId: background?.id, assertTarget }));
             } else {
-                ({ type, getMessage } = await saveReply({ type: 'appendFinal', getMessage, title, swipes, reasoning, imageUrls, reasoningSignature }));
+                ({ type, getMessage } = await saveReply({ type: 'appendFinal', getMessage, title, swipes, reasoning, imageUrls, reasoningSignature, assertTarget }));
             }
+            assertTarget();
 
+            if (background && (generationController !== abortController || chat.at(-1)?.extra?.background_id !== background.id)) {
+                if (generationController === abortController && !streamingProcessor) unblockGeneration(type);
+                return;
+            }
             // This relies on `saveReply` having been called to add the message to the chat, so it must be last.
             parseAndSaveLogprobs(data, continue_mag);
         }
@@ -5658,7 +6108,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             const hasToolCalls = ToolManager.hasToolCalls(data);
             const shouldDeleteMessage = type !== 'swipe' && ['', '...'].includes(getMessage) && !reasoning;
             hasToolCalls && shouldDeleteMessage && await deleteLastMessage();
-            const invocationResult = await ToolManager.invokeFunctionTools(data, { reasoningText: reasoning });
+            assertTarget();
+            const invocationResult = await ToolManager.invokeFunctionTools(data, { reasoningText: reasoning, assertTarget });
+            assertTarget();
             const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
             if (hasToolCalls) {
                 if (shouldStopGeneration) {
@@ -5670,11 +6122,15 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 }
 
                 depth = depth + 1;
-                await ToolManager.saveFunctionToolInvocations(invocationResult.invocations);
+                await ToolManager.saveFunctionToolInvocations(invocationResult.invocations, assertTarget, background?.id);
+                assertTarget();
                 return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth }, dryRun);
             }
         }
 
+        await saveGenerationResult(isImpersonate ? undefined : chat.at(-1));
+        assertTarget();
+        if (background && generationController !== abortController) return;
         if (type !== 'quiet') {
             playMessageSound();
         }
@@ -5685,8 +6141,6 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
         }
 
-        console.debug('/api/chats/save called by /Generate');
-        await saveChatConditional();
         unblockGeneration(type);
         streamingProcessor = null;
 
@@ -5704,8 +6158,21 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
      * @throws {Error|object} Re-throws the exception
      */
     function onError(exception) {
+        if (exception instanceof GenerationTargetError || exception instanceof GenerationSaveError) throw exception;
+        if (exception?.generationUnknown && type !== 'quiet' && ownsInput() && chat.length) unknownTurns.add(chat.at(-1));
+        if (ownerProcessor?.interrupted) {
+            if (ownsInput() && chat.length) unknownTurns.add(chat.at(-1));
+            throw exception; // onErrorStreaming already released the UI
+        }
+        if (background && (generationController !== abortController || (ownerProcessor && streamingProcessor !== ownerProcessor))) throw exception;
+        const refused = exception?.code === 'save_wait_timeout' || exception?.code === 'save_result_unknown';
+        if (refused) {
+            if (background) finishBackground(background.id);
+            generationNotice(exception.error?.message ?? exception.message, textareaText);
+        } else if (textareaText) generationNotice('生成未正常完成，请先核对已保存的消息和用量。', textareaText);
+        if (background && exception?.name === 'TypeError') interruptedBackground(background.id);
         // if the response JSON was thrown (novel|textgenerationwebui|kobold), show the error message
-        if (typeof exception?.error?.message === 'string') {
+        if (!refused && typeof exception?.error?.message === 'string') {
             toastr.error(exception.error.message, t`Text generation error`, { timeOut: 10000, extendedTimeOut: 20000 });
         }
 
@@ -5735,6 +6202,7 @@ async function scanWorldInfo(quietPrompt, messages, maxContext, dryRun, scanData
  * Stops the generation and any streaming if it is currently running.
  */
 export function stopGeneration() {
+    cancelBackground(streamingProcessor?.abortController.signal ?? abortController?.signal);
     let stopped = false;
     if (streamingProcessor) {
         streamingProcessor.onStopStreaming();
@@ -5991,6 +6459,60 @@ export function removeMacros(str) {
     return (str ?? '').replace(/\{\{[\s\S]*?\}\}/gm, '').trim();
 }
 
+// Keep the local row (including attachments) until the user reopens the chat.
+// A lost acknowledgement may already have committed it. Never append it twice.
+const unconfirmedMessages = new WeakSet();
+// Keep incomplete drafts saveable, but stop a fresh ID or adapter from
+// retrying an uncertain paid turn until the user checks and reloads history.
+const unknownTurns = new WeakSet();
+
+export function hasUnconfirmedGeneration() {
+    const session = ChatSaveDeadline.current();
+    return Boolean(session?.loading || session?.saveUnknown) || chat.some(message => unknownTurns.has(message) || unconfirmedMessages.has(message));
+}
+
+class GenerationSaveError extends Error {
+    name = 'GenerationSaveError';
+}
+
+// A failed ACK may still mean the write committed. Preserve the original row
+// for recovery, but do not retry it or let automation advance this load.
+export async function saveGenerationResult(message) {
+    let cause;
+    try {
+        if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true }) !== false && (!message || chat.includes(message))) return;
+    } catch (error) {
+        cause = error;
+    }
+    if (message) unconfirmedMessages.add(message);
+    const result = JSON.stringify(message ?? { mes: document.getElementById('send_textarea')?.value });
+    const label = message?.extra?.tool_invocations ? '工具结果' : '回复';
+    const reason = cause?.code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入' : cause?.code === 'save_result_unknown' ? '保存结果未知' : '保存未确认';
+    toastr.warning(`${label}${reason}，已停止后续生成。点击下载本地结果，重新打开聊天核对，勿重复发送或执行工具。`, undefined, {
+        timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: false,
+        onclick: () => download(result, 'generation-result.json', 'application/json'),
+    });
+    throw new GenerationSaveError('Generation save was not confirmed', { cause });
+}
+
+class UserMessageSaveError extends Error {
+    constructor(cause = undefined) {
+        super('User message save was not confirmed', { cause });
+        this.name = 'UserMessageSaveError';
+    }
+}
+
+async function saveUserMessage(message) {
+    try {
+        if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true }) !== false && chat.includes(message)) return;
+    } catch (error) {
+        unconfirmedMessages.add(message);
+        throw new UserMessageSaveError(error);
+    }
+    unconfirmedMessages.add(message);
+    throw new UserMessageSaveError();
+}
+
 /**
  * Inserts a user message into the chat history.
  * @param {string} messageText Message text.
@@ -6002,6 +6524,13 @@ export function removeMacros(str) {
  * @returns {Promise<any>} A promise that resolves to the message when it is inserted.
  */
 export async function sendMessageAsUser(messageText, messageBias, insertAt = null, compact = false, name = name1, avatar = user_avatar) {
+    if (chat.some(row => unconfirmedMessages.has(row))) throw new UserMessageSaveError();
+    const origin = chatLoadGeneration;
+    const file = getCurrentChatId();
+    const group = selected_group;
+    const checkChat = () => {
+        if (origin !== chatLoadGeneration || file !== getCurrentChatId() || group !== selected_group) throw new UserMessageSaveError();
+    };
     messageText = getRegexedString(messageText, regex_placement.USER_INPUT);
 
     const message = {
@@ -6030,21 +6559,24 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
     }
 
     await populateFileAttachment(message);
+    checkChat();
     statMesProcess(message, 'user', characters, this_chid, '');
 
     chat_metadata.tainted = true;
 
     if (typeof insertAt === 'number' && insertAt >= 0 && insertAt <= chat.length) {
         chat.splice(insertAt, 0, message);
-        await saveChatConditional();
+        await saveUserMessage(message);
         await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
+        checkChat();
         await reloadCurrentChat();
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);
     } else {
         chat.push(message);
-        await saveChatConditional();
+        await saveUserMessage(message);
         const chat_id = (chat.length - 1);
         await eventSource.emit(event_types.MESSAGE_SENT, chat_id);
+        checkChat();
         addOneMessage(message);
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, chat_id);
     }
@@ -6232,6 +6764,8 @@ function setInContextMessages(msgInContextCount, type) {
 
 /**
  * @typedef {object} AdditionalRequestOptions
+ * @property {Record<string, string>} [background] Headers for a recoverable chat turn
+ * @property {(headers: Record<string, string>) => void} [assertTarget] Synchronous check immediately before model dispatch
  * @property {JsonSchema} [jsonSchema]
  */
 
@@ -6249,12 +6783,13 @@ export async function sendGenerationRequest(type, data, options = {}) {
     }
 
     if (main_api === 'koboldhorde') {
-        return await generateHorde(data.prompt, data, abortController.signal, true);
+        return await generateHorde(data.prompt, data, abortController.signal, true, options.background, options.assertTarget);
     }
 
-    const response = await fetch(getGenerateUrl(main_api), {
+    const response = await fetchGeneration(getGenerateUrl(main_api), {
+        assertTarget: options.assertTarget,
         method: 'POST',
-        headers: getRequestHeaders(),
+        headers: { ...getRequestHeaders(), ...options.background },
         cache: 'no-cache',
         body: JSON.stringify(data),
         signal: abortController.signal,
@@ -6283,11 +6818,11 @@ export async function sendStreamingRequest(type, data, options = {}) {
         case 'openai':
             return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, options);
         case 'textgenerationwebui':
-            return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal);
+            return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget);
         case 'novel':
-            return await generateNovelWithStreaming(data, streamingProcessor.abortController.signal);
+            return await generateNovelWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget);
         case 'kobold':
-            return await generateKoboldWithStreaming(data, streamingProcessor.abortController.signal);
+            return await generateKoboldWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget);
         default:
             throw new Error('Streaming is enabled, but the current API does not support streaming.');
     }
@@ -6764,12 +7299,15 @@ async function processImageAttachment(message, { imageUrls }) {
  * @property {string} [reasoning] Message reasoning
  * @property {string[]} [imageUrls] Links to images
  * @property {string?} [reasoningSignature] Encrypted signature of the reasoning text
+ * @property {string} [backgroundId] Recoverable generation ID
+ * @property {() => void} [assertTarget] Check the original chat after asynchronous rendering steps
  *
  * @typedef {object} SaveReplyResult
  * @property {string} type Type of generation
  * @property {string} getMessage Generated message
  */
-export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], reasoning = '', imageUrls = [], reasoningSignature = null }) {
+export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], reasoning = '', imageUrls = [], reasoningSignature = null, backgroundId = undefined, assertTarget = undefined }) {
+    assertTarget?.();
     // Backward compatibility
     if (arguments.length > 1 && typeof arguments[0] !== 'object') {
         console.trace('saveReply called with positional arguments. Please use an object instead.');
@@ -6783,13 +7321,13 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         type = 'normal';
     }
 
-    if (chat.length && (!lastMessage.extra || typeof lastMessage.extra !== 'object')) {
-        lastMessage.extra = {};
-    }
-
-    // Coerce null/undefined to empty string
-    if (chat.length && !lastMessage.extra.reasoning) {
-        lastMessage.extra.reasoning = '';
+    if (lastMessage && ['swipe', 'append', 'continue', 'appendFinal'].includes(type)) {
+        // Only the original candidate owns the generation. Never copy its
+        // authorization to a new swipe or an extended answer, even at render.
+        if (!lastMessage.extra || typeof lastMessage.extra !== 'object') lastMessage.extra = {};
+        delete lastMessage.extra.background_id;
+        delete lastMessage.extra.background_draft;
+        lastMessage.extra.reasoning ||= '';
     }
 
     if (!reasoning) {
@@ -6817,8 +7355,10 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
                 const tokenCountText = (reasoning || '') + lastMessage.mes;
                 lastMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
             }
+            assertTarget?.();
             const chat_id = (chat.length - 1);
             !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+            assertTarget?.();
             addOneMessage(chat[chat_id], { type: 'swipe' });
             !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
         } else {
@@ -6842,8 +7382,10 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             const tokenCountText = (reasoning || '') + lastMessage.mes;
             lastMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
         }
+        assertTarget?.();
         const chat_id = (chat.length - 1);
         !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        assertTarget?.();
         addOneMessage(chat[chat_id], { type: 'swipe' });
         !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
     } else if (type === 'appendFinal') {
@@ -6864,8 +7406,10 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             const tokenCountText = (reasoning || '') + lastMessage.mes;
             lastMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
         }
+        assertTarget?.();
         const chat_id = (chat.length - 1);
         !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        assertTarget?.();
         addOneMessage(chat[chat_id], { type: 'swipe' });
         !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
     } else {
@@ -6873,6 +7417,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         const newMessage = {};
         chat.push(newMessage);
         newMessage.extra = {};
+        if (backgroundId) newMessage.extra.background_id = backgroundId;
         newMessage.name = name2;
         newMessage.is_user = false;
         newMessage.send_date = getMessageTimeStamp();
@@ -6894,6 +7439,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             newMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
         }
 
+        assertTarget?.();
         if (selected_group) {
             console.debug('entering chat update for groups');
             let avatarImg = 'img/ai4.png';
@@ -6906,13 +7452,19 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         }
 
         await processImageAttachment(newMessage, { imageUrls });
+        assertTarget?.();
         const chat_id = (chat.length - 1);
 
+        if (backgroundId && chat.at(-1) !== newMessage) return { type, getMessage };
         !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        assertTarget?.();
+        if (backgroundId && chat.at(-1) !== newMessage) return { type, getMessage };
         addOneMessage(chat[chat_id]);
         !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
+        if (backgroundId && chat.at(-1) !== newMessage) return { type, getMessage };
     }
 
+    assertTarget?.();
     const item = chat[chat.length - 1];
     if (item.swipe_info === undefined) {
         item.swipe_info = [];
@@ -6940,6 +7492,8 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
 
     if (Array.isArray(swipes) && swipes.length > 0) {
         const swipeInfoExtra = structuredClone(item.extra ?? {});
+        delete swipeInfoExtra.background_id;
+        delete swipeInfoExtra.background_draft;
         delete swipeInfoExtra.token_count;
         delete swipeInfoExtra.reasoning;
         delete swipeInfoExtra.reasoning_duration;
@@ -7143,6 +7697,14 @@ export function syncSwipeToMes(messageId = null, swipeId = null, targetMessage =
     targetMessage.gen_started = targetSwipeInfo?.gen_started;
     targetMessage.gen_finished = targetSwipeInfo?.gen_finished;
     targetMessage.extra = structuredClone(targetSwipeInfo?.extra) ?? {};
+    // Old multi-response generations copied the first completion's tags
+    // to all alternatives. A generated alternate never owned that job.
+    if (targetSwipeId > 0) {
+        const first = targetMessage.swipe_info[0]?.extra;
+        for (const key of ['background_id', 'background_draft']) {
+            if (first?.[key] && targetMessage.extra[key] === first[key]) delete targetMessage.extra[key];
+        }
+    }
 
     return true;
 }
@@ -7471,6 +8033,7 @@ async function renamePastChats(oldAvatar, newAvatar, newName) {
                         ch_name: newName,
                         file_name: fileNameWithoutExtension,
                         chat: currentChat,
+                        version: getChatResponse.headers.get('X-ST-Chat-Version'),
                         avatar_url: newAvatar,
                     }),
                     cache: 'no-cache',
@@ -7489,12 +8052,14 @@ async function renamePastChats(oldAvatar, newAvatar, newName) {
 }
 
 export function saveChatDebounced() {
+    const generation = chatLoadGeneration;
     const chid = this_chid;
     const selectedGroup = selected_group;
 
     cancelDebouncedChatSave();
 
     chatSaveTimeout = setTimeout(async () => {
+        if (generation !== chatLoadGeneration) return;
         if (selectedGroup !== selected_group) {
             console.warn('Chat save timeout triggered, but group changed. Aborting.');
             return;
@@ -7506,35 +8071,102 @@ export function saveChatDebounced() {
         }
 
         console.debug('Chat save timeout triggered');
-        await saveChatConditional();
-        console.debug('Chat saved');
+        if (await saveChatConditional() !== false) console.debug('Chat saved');
     }, DEFAULT_SAVE_EDIT_TIMEOUT);
+}
+
+// The deadline belongs to the observer, not the writer. Only the writer's
+// finally blocks can release pending/isChatSaving, even after this returns.
+export class ChatSaveDeadline {
+    static current() {
+        return selected_group ? getGroupSaveSession() : loadedChat;
+    }
+
+    // Both chat routes can fail AFTER replacing the file (e.g. checkpoint
+    // or backup). Only known pre-write rejections end our uncertainty. An
+    // error payload, even one that looks like a conflict, isn't a receipt.
+    rejected(status) {
+        if (![400, 401, 403, 409, 413].includes(status)) return this.fail('save_result_unknown');
+        this.started = false;
+        if (this.session) this.session.saveUnknown = false;
+        return true;
+    }
+
+    static refusal(code) {
+        const reason = code === 'save_wait_timeout' ? '等待保存超时' : '保存结果未知';
+        return { code, error: { message: `未发送生成请求：${reason}。请保留草稿并核对聊天，勿重复发送。` } };
+    }
+
+    constructor(session) {
+        this.session = session;
+        this.previousFailure = session?.saveFailure;
+    }
+
+    fail(code) {
+        if (!this.failure) {
+            this.failure = Object.assign(new Error(code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入。' : '已提交聊天保存，结果未知。'), { code });
+            if (this.session) {
+                this.session.saveFailure = { code };
+                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code });
+                if (code === 'save_result_unknown') this.session.saveUnknown = true;
+            }
+        }
+        return false;
+    }
+
+    async observe(write, throwOnFailure) {
+        let timer;
+        this.timeout = new Promise(resolve => {
+            timer = setTimeout(() => resolve(this.fail(this.started ? 'save_result_unknown' : 'save_wait_timeout')), 30000);
+        });
+        try {
+            const result = await Promise.race([write(), this.timeout]);
+            if (!this.failure) return result;
+            if (throwOnFailure) throw this.failure;
+            toastr.warning(this.failure.message + ' 请保留本地编辑，重新打开聊天核对，勿重复提交。', undefined,
+                { preventDuplicates: true, timeOut: 0, extendedTimeOut: 0, closeButton: true });
+            return false;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
 }
 
 /**
  * Saves the chat to the server.
  * @param {object} [options] - Additional options.
+ * @param {boolean} [options.throwOnFailure] Reject with save_wait_timeout or save_result_unknown instead of returning false.
  * @param {string} [options.chatName] The name of the chat file to save to
  * @param {object} [options.withMetadata] Additional metadata to save with the chat
  * @param {number} [options.mesId] The message ID to save the chat up to
  * @param {boolean} [options.force] Force the saving despite the integrity check result
+ * @param {AbortSignal} [options.signal] Optional deadline for the save request.
  * @param {ChatMessage[]} [options.chatData] Chat snapshot to save instead of the current in-memory chat
  *
- * @returns {Promise<void>}
+ * @returns {Promise<boolean|void>} False if the snapshot was not saved.
  */
-export async function saveChat({ chatName, withMetadata, mesId, force = false, chatData = undefined } = {}) {
+export async function saveChat(options = {}) {
+    if (typeof options !== 'object') {
+        console.trace('saveChat called with positional arguments. Please use an object instead.');
+        const [chatName, withMetadata, mesId, force] = arguments;
+        options = { chatName, withMetadata, mesId, force };
+    }
+    const deadline = new ChatSaveDeadline(options.chatName ? undefined : loadedChat);
+    return deadline.observe(() => writeChatSnapshot(deadline, options), options.throwOnFailure);
+}
+
+async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, force = false, chatData = undefined, signal = undefined }) {
     if (selected_group) {
         toastr.error(t`Operation was aborted to prevent data corruption.`, t`saveChat called for a group chat`);
         throw new Error('saveChat called for a group chat');
     }
 
-    if (arguments.length > 0 && typeof arguments[0] !== 'object') {
-        console.trace('saveChat called with positional arguments. Please use an object instead.');
-        [chatName, withMetadata, mesId, force] = arguments;
-    }
-
-    const metadata = { ...chat_metadata, ...(withMetadata || {}) };
     const fileName = chatName ?? characters[this_chid]?.chat;
+    const avatar = characters[this_chid]?.avatar;
+    const origin = chatLoadGeneration;
+    const session = loadedChat;
+    const sameChat = () => !selected_group && characters[this_chid]?.avatar === avatar
+        && characters[this_chid]?.chat === fileName && chatLoadGeneration === origin && loadedChat === session;
 
     if (!fileName && name2 === neutralCharacterName) {
         // TODO: Do something for a temporary chat with no character.
@@ -7546,6 +8178,19 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         return;
     }
 
+    // Explicit destinations (branches/checkpoints) are create-only. Normal
+    // saves serialize per load, including direct calls from extensions.
+    if (!chatName) {
+        if (!getChatVersion(avatar, fileName)) return false;
+        if (session.saveUnknown) return deadline.fail('save_result_unknown');
+        while (session.pending) {
+            await Promise.race([session.pending, deadline.timeout]);
+            if (deadline.failure || !sameChat()) return false;
+        }
+        if (session.saveUnknown) return deadline.fail('save_result_unknown');
+        if (deadline.previousFailure !== session.saveFailure) return false;
+    }
+    const metadata = { ...chat_metadata, ...(withMetadata || {}) };
     characters[this_chid].date_last_chat = Date.now();
 
     const trimmedChat = Array.isArray(chatData)
@@ -7554,6 +8199,17 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
             ? chat.slice(0, Number(mesId) + 1)
             : chat.slice();
 
+    // A plugin can persist metadata midway through streaming. Mark just the
+    // serialized draft so the server can replace it with this job's final text.
+    const processor = streamingProcessor;
+    let progressId;
+    if (!chatData && mesId === undefined && !chatName && processor?.backgroundId && !processor.isFinished && !processor.isStopped
+        && processor.message && trimmedChat.at(-1) === processor.message) {
+        const draft = processor.message;
+        progressId = processor.backgroundId;
+        trimmedChat[trimmedChat.length - 1] = { ...draft, extra: { ...draft.extra, background_draft: processor.backgroundId } };
+    }
+
     /** @type {ChatHeader} */
     const chatHeader = {
         chat_metadata: metadata,
@@ -7561,51 +8217,111 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         character_name: 'unused',
     };
 
+    const backgroundId = trimmedChat.at(-1)?.extra?.background_id;
+    const version = chatName ? 'new' : session.version;
+    const warnConflict = (uncertain = false) => {
+        if (uncertain && session.saveNotice?.[0]?.isConnected) return false;
+        if (!chatName && !uncertain) session.conflict = true;
+        const onclick = () => {
+            const rows = !chatName && sameChat()
+                ? [{ ...chatHeader, chat_metadata }, ...chat] : [chatHeader, ...trimmedChat];
+            download(rows.map(row => JSON.stringify(row)).join('\n'), `${fileName} - local.jsonl`, 'application/jsonl');
+        };
+        const text = uncertain
+            ? `聊天「${fileName}」的回复保存回执丢失，正在核对，已暂停写入。点击下载本地 JSONL 副本，或从历史列表重新打开核对。`
+            : `聊天「${fileName}」已变化，保存被拒绝。点击此提示下载本地 JSONL 副本，再重新打开聊天核对或导入副本。`;
+        const notice = toastr.warning(text, undefined,
+            { onclick, escapeHtml: true, timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: true });
+        if (uncertain) session.saveNotice = notice;
+        return false;
+    };
+    if (!chatName && session.interruptedSave) return warnConflict(true);
+    if (!chatName && session.conflict) return warnConflict();
+    let release, finalSave;
+    if (!chatName) session.pending = new Promise(resolve => { release = resolve; });
     try {
-        const saveChatRequest = await compressRequest({
+        // Edits during compression or the network wait must remain dirty.
+        const baseline = !chatName && chatSnapshot(trimmedChat, metadata);
+        const savedMetadata = !chatName && JSON.stringify(metadata);
+        const progressBaseline = progressId ? chatSnapshot(trimmedChat.slice(0, -1), metadata) : undefined;
+        const rows = !chatName && session.deltaSupported ? serializeChatRows(trimmedChat) : undefined;
+        // Explicit snapshots and the first background completion keep the
+        // full-request replay protocol. Later edits to a saved reply can diff.
+        const previous = backgroundId && session?.rows && JSON.parse(session.rows.at(-1));
+        const completion = backgroundId && (previous?.extra?.background_id !== backgroundId || previous.extra.background_draft);
+        const delta = rows && !chatData && mesId === undefined && !force && !progressId && !completion
+            && !trimmedChat.at(-1)?.extra?.background_draft && version !== 'new'
+            && createChatDelta(session.rows, rows, chatHeader, baseline);
+        // Capture the exact outgoing candidate before compression yields. The
+        // shallow message references may already have changed by fetch failure.
+        const message = trimmedChat.at(-1);
+        const candidate = completion && !chatName && !chatData && mesId === undefined && !progressId && !message.extra.background_draft
+            && { message, swipeId: message.swipe_id, version, baseline };
+        const saveChatRequest = await Promise.race([deadline.timeout, compressRequest({
             method: 'POST',
             cache: 'no-cache',
             headers: getRequestHeaders(),
             body: JSON.stringify({
                 ch_name: characters[this_chid].name,
                 file_name: fileName,
-                chat: [chatHeader, ...trimmedChat],
-                avatar_url: characters[this_chid].avatar,
+                ...(delta ? { delta } : { chat: [chatHeader, ...trimmedChat] }),
+                progressId,
+                version,
+                avatar_url: avatar,
                 force: force,
             }),
-        });
-        const result = await fetch('/api/chats/save', saveChatRequest);
-
+        })]);
+        if (deadline.failure || (!chatName && !sameChat())) return false;
+        finalSave = candidate;
+        if (finalSave) session.pendingBackgroundId = backgroundId;
+        const requestTimeout = AbortSignal.timeout(45000);
+        deadline.started = true;
+        const result = await fetch('/api/chats/save', { ...saveChatRequest, signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout });
+        if (!result.ok && !deadline.rejected(result.status)) throw new Error(`Unconfirmed chat save: HTTP ${result.status}`);
+        const data = await result.json();
         if (result.ok) {
-            return;
+            if (typeof data?.version !== 'string' || !data.version || data.ok === false || data.error) throw new Error('Invalid chat save acknowledgement');
+            deadline.started = false;
+            if (!chatName && (!sameChat() || session.version !== version)) return false;
+            if (!chatName) {
+                session.saveUnknown = false;
+                session.version = data.version;
+                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code: 'confirmed' });
+                session.baseline = baseline;
+                session.savedMetadata = savedMetadata;
+                session.progressBaseline = progressBaseline;
+                if (!trimmedChat.at(-1)?.extra?.background_draft) session.interruptedDraft = undefined;
+                session.rows = rows;
+                session.integrity = data.integrity ?? metadata.integrity;
+                session.notice = undefined;
+                if (data.integrity && chat_metadata.integrity === metadata.integrity) chat_metadata.integrity = data.integrity;
+                if (backgroundId && !trimmedChat.at(-1)?.extra?.background_draft) finishBackground(backgroundId);
+            }
+            return true;
         }
-
-        const errorData = await result.json();
-        const isIntegrityError = errorData?.error === 'integrity' && !force;
-        if (!isIntegrityError) {
-            throw new Error(result.statusText);
+        if (result.status === 409 || ['integrity', 'background_conflict', 'background_saved', 'version_conflict'].includes(data?.error)) {
+            return warnConflict();
         }
-
-        const popupResult = await Popup.show.input(
-            t`ERROR: Chat integrity check failed while saving the file.`,
-            t`<p>After you click OK, the page will be reloaded to prevent data corruption.</p>
-              <p>To confirm an overwrite (and potentially <b>LOSE YOUR DATA</b>), enter <code>OVERWRITE</code> (in all caps) in the box below before clicking OK.</p>`,
-            '',
-            { okButton: 'OK', cancelButton: false },
-        );
-
-        const forceSaveConfirmed = popupResult === 'OVERWRITE';
-
-        if (!forceSaveConfirmed) {
-            console.warn('Chat integrity check failed, and user did not confirm the overwrite. Reloading the page.');
-            window.location.reload();
-            return;
-        }
-
-        await saveChat({ chatName, withMetadata, mesId, force: true });
+        throw new Error(result.statusText);
     } catch (error) {
         console.error(error);
+        if (deadline.started) deadline.fail('save_result_unknown');
+        if (!chatName && !sameChat()) return false;
+        if (!chatName && backgroundId) {
+            const ticket = interruptedBackground(backgroundId, finalSave);
+            if (ticket) {
+                session.interruptedSave = ticket;
+                return warnConflict(true);
+            }
+        }
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Chat could not be saved`);
+        return false;
+    } finally {
+        if (release) {
+            session.pendingBackgroundId = undefined;
+            session.pending = undefined;
+            release();
+        }
     }
 }
 
@@ -7762,9 +8478,153 @@ export async function unshallowCharacter(characterId) {
 }
 
 let chatLoadGeneration = 0;
+// Keep the version outside chat_metadata: extensions replace that object and
+// branches copy it. Each load, even of the same filename, owns a new session.
+let loadedChat;
+
+export function getChatVersion(avatar = characters[this_chid]?.avatar, fileName = characters[this_chid]?.chat) {
+    if (!selected_group && loadedChat?.avatar === avatar && loadedChat?.fileName === fileName) return loadedChat?.version;
+}
+
+export function hasChatSaveConflict() {
+    return Boolean(getChatVersion() && (loadedChat.conflict || loadedChat.interruptedSave || loadedChat.saveUnknown));
+}
+
+function chatSnapshot(messages, metadata) {
+    // A save acknowledgement may rotate integrity. Compare it separately.
+    return sha256(JSON.stringify([{ ...metadata, integrity: undefined }, messages]));
+}
+
+function installChat(avatar, fileName, version, data, deltaSupported = false) {
+    chat_metadata = data.shift()?.chat_metadata ?? {};
+    // Capture the server rows before rendering upgrades legacy media/swipes.
+    const rows = deltaSupported ? serializeChatRows(data) : undefined;
+    chat.splice(0, chat.length, ...data);
+    chat.forEach(ensureMessageMediaIsArray);
+    if (!chat_metadata.integrity) chat_metadata.integrity = uuidv4();
+    // Rendering initializes legacy swipe structures. Normalize before taking
+    // the clean snapshot so a first render alone doesn't look like an edit.
+    chat.forEach((message, index) => {
+        if (ensureSwipes(message)) syncMesToSwipe(index);
+    });
+    loadedChat = { avatar, fileName, version, integrity: chat_metadata.integrity, baseline: chatSnapshot(chat, chat_metadata), deltaSupported, rows };
+}
+
+export function captureChatSession(mode = 'strict') {
+    const session = loadedChat;
+    const generation = chatLoadGeneration;
+    const version = getChatVersion();
+    const failure = session?.saveFailure;
+    const integrity = chat_metadata.integrity;
+    const sameLoad = () => !!version && session === loadedChat && generation === chatLoadGeneration && !!getChatVersion()
+        && failure === session.saveFailure && !hasChatSaveConflict() && integrity === chat_metadata.integrity;
+    if (mode === 'load') return sameLoad;
+    if (mode === 'settle') return async () => {
+        // Wait only for writes on this load. Never abort a writer or retry the model.
+        if (!sameLoad() || !session.pending) return sameLoad();
+        let timer;
+        const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), 15000); });
+        try {
+            while (sameLoad() && session.pending) {
+                if (!await Promise.race([session.pending.then(() => true), timeout])) return false;
+            }
+            return sameLoad();
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+    if (mode === 'confirmed') return () => sameLoad() && !session.pending && !hasUnconfirmedGeneration() && session.integrity === integrity
+        && session.baseline === chatSnapshot(chat, chat_metadata);
+    if (mode === 'prompt') {
+        const check = captureDispatchChat();
+        return () => {
+            try { return sameLoad() && !!check(undefined, true); } catch { return false; }
+        };
+    }
+    return () => !!version && session === loadedChat && generation === chatLoadGeneration && getChatVersion() === version;
+}
+
+// Fetch first, then revalidate immediately before swapping data. Never clear
+// an editor while waiting for a remote change to load.
+export async function syncRemoteChat(version, current, job = undefined) {
+    if (!version || !current()) return;
+    const session = loadedChat;
+    const { avatar, fileName, interruptedDraft: draft, interruptedSave: save } = session;
+    // A reconnect can see our own commit before fetch settles. Its response
+    // will either advance the session or restart polling with a recovery ticket.
+    if (session.pendingBackgroundId && session.pendingBackgroundId === job?.id && job.state === 'saved') return;
+    if (version === session.version && !save) return;
+    const matchesCommit = (last, data) => {
+        if (save.message !== last || save.version !== session.version || save.integrity !== session.integrity
+            || last.extra?.background_id !== save.id || last.extra.background_draft || last.is_user || last.is_system
+            || last.swipe_id !== save.swipeId || save.count !== chat.length - 1 || !chat.at(-2)?.is_user
+            || chat.at(-2).send_date !== save.date || sha256(JSON.stringify(chat.at(-2).mes)) !== save.promptHash
+            || job?.state !== 'saved' || job.id !== save.id || job.count !== save.count || job.promptHash !== save.promptHash
+            || (job.date && job.date !== save.date) || (job.integrity && job.integrity !== save.integrity)
+            || job.replyVersion !== version || version === save.version) return false;
+        // The server rotates integrity on commit. Every other field, including
+        // metadata, swipe history and plugin data, must match the submitted bytes.
+        if (!data) return true;
+        const metadata = data[0]?.chat_metadata;
+        return metadata?.integrity && metadata.integrity !== save.integrity && data.length === save.count + 2
+            && chatSnapshot(data.slice(1), metadata) === save.baseline;
+    };
+    const canApply = (data = undefined) => {
+        if (!current() || session.conflict || (session.saveUnknown && !save) || session.notice === version) return false;
+        const last = chat.at(-1);
+        const owned = draft && draft.message === last && draft.id === last.extra?.background_draft && draft.version === session.version
+            && job?.state === 'saved' && job.id === draft.id && job.count === chat.length - 1
+            && job.promptHash === sha256(JSON.stringify(chat.at(-2)?.mes))
+            && (!job.integrity || job.integrity === session.integrity)
+            && (!data || (data.length === job.count + 2 && data.at(-1)?.extra?.background_id === draft.id
+                && !data.at(-1).extra.background_draft && !data.at(-1).is_user && !data.at(-1).is_system
+                && data.at(-2)?.is_user && data.at(-2).send_date === chat.at(-2).send_date && data.at(-2).mes === chat.at(-2).mes));
+        const busy = session.pending || isChatSaving || isGenerating() || this_edit_mes_id !== undefined || is_delete_mode
+            || document.querySelector('.edit_textarea, .reasoning_edit_textarea') || document.getElementById('send_textarea')?.value
+            || ((draft || last?.extra?.background_draft) && !owned) || chat_metadata.integrity !== session.integrity
+            || (save && !matchesCommit(last, data)) || chatSnapshot(chat, chat_metadata) !== (save?.baseline ?? (owned ? draft.baseline : session.baseline));
+        if (!busy && version !== 'new') return true;
+        session.notice = version;
+        if (session.saveNotice) toastr.clear(session.saveNotice);
+        const onclick = () => {
+            if (session !== loadedChat || !getChatVersion()) return;
+            const drafts = [...document.querySelectorAll('#send_textarea, .edit_textarea, .reasoning_edit_textarea')]
+                .filter(el => el.value).map(el => ({ field: el.id || el.className, text: el.value }));
+            const header = { chat_metadata, local_drafts: drafts };
+            download([header, ...chat].map(row => JSON.stringify(row)).join('\n'), `${fileName} - local.jsonl`, 'application/jsonl');
+        };
+        const reason = save ? '无法核实本次回复的保存结果' : '已在其他设备更改或移走';
+        const notice = toastr.warning(`聊天「${fileName}」${reason}。已保留本地内容。点击下载含草稿的副本，或从历史列表重新打开以使用远端版本。`, undefined,
+            { onclick, escapeHtml: true, timeOut: 0, extendedTimeOut: 0, closeButton: true });
+        if (save) session.saveNotice = notice;
+        return false;
+    };
+    if (!canApply()) return;
+    const response = await fetch('/api/chats/get', {
+        method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
+        body: JSON.stringify({ avatar_url: avatar, file_name: fileName }),
+    });
+    if (!response.ok) throw new Error('Remote chat unavailable');
+    const data = await response.json();
+    if (!current() || response.headers.get('X-ST-Chat-Version') !== version || !Array.isArray(data) || !data.length) return;
+    await saveItemizedPrompts();
+    if (!canApply(data)) return;
+    if (session.saveNotice) toastr.clear(session.saveNotice);
+    const generation = ++chatLoadGeneration;
+    resetChatView();
+    installChat(avatar, fileName, version, data, response.headers.get('X-ST-Chat-Delta') === 'splice-v1');
+    const isCurrent = () => generation === chatLoadGeneration && !!getChatVersion(avatar, fileName)
+        && characters[this_chid]?.avatar === avatar && characters[this_chid]?.chat === fileName;
+    await getChatResult(isCurrent, true);
+    if (!isCurrent()) return;
+    refreshSwipeButtons();
+    eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
+}
 
 export async function getChat() {
     const generation = ++chatLoadGeneration;
+    if (loadedChat?.saveNotice) toastr.clear(loadedChat.saveNotice);
+    loadedChat = undefined;
     const avatar = characters[this_chid]?.avatar;
     let fileName;
     const isCurrent = () => generation === chatLoadGeneration && !selected_group
@@ -7792,20 +8652,9 @@ export async function getChat() {
         const data = await response.json();
         if (!isCurrent()) return;
         if (!Array.isArray(data)) throw new Error('Invalid chat response');
-        if (data.length > 0) {
-            /** @type {ChatHeader} */
-            const chatHeader = data.shift();
-            chat_metadata = chatHeader?.chat_metadata ?? {};
-            chat.splice(0, chat.length, ...data);
-            chat.forEach(ensureMessageMediaIsArray);
-        } else {
-            // An empty/corrupted chat file
-            chat.splice(0, chat.length);
-            chat_metadata = {};
-        }
-        if (!chat_metadata.integrity) {
-            chat_metadata.integrity = uuidv4();
-        }
+        const version = response.headers.get('X-ST-Chat-Version');
+        if (!version) throw new Error('Missing chat version');
+        installChat(avatar, fileName, version, data, response.headers.get('X-ST-Chat-Delta') === 'splice-v1');
         await getChatResult(isCurrent);
         if (!isCurrent()) return;
         eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
@@ -7824,10 +8673,10 @@ export async function getChat() {
     }
 }
 
-async function getChatResult(isCurrent) {
+async function getChatResult(isCurrent, remote = false) {
     name2 = characters[this_chid].name;
     let freshChat = false;
-    if (chat.length === 0) {
+    if (!remote && chat.length === 0) {
         const message = getFirstMessage();
         if (message.mes) {
             chat.push(message);
@@ -7847,7 +8696,7 @@ async function getChatResult(isCurrent) {
     if (!isCurrent()) return;
     if (freshChat) await eventSource.emit(event_types.CHAT_CREATED);
 
-    if (isCurrent() && chat.length === 1) {
+    if (!remote && isCurrent() && chat.length === 1) {
         const chat_id = (chat.length - 1);
         await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, 'first_message');
         await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, 'first_message');
@@ -8749,6 +9598,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         for (const chat of filteredData) {
             const isSelected = currentChat === chat.file_name;
             const template = $('#past_chat_template .select_chat_block_wrapper').clone();
+            template.data('version', chat.version);
             template.find('.select_chat_block').attr('file_name', chat.file_name);
             template.find('.avatar img').attr('src', avatarImg);
             template.find('.select_chat_block_filename').text(chat.file_name);
@@ -9564,34 +10414,53 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
     return newSwipeId;
 }
 
-export async function saveMetadata() {
-    return await saveChatConditional();
+export async function saveMetadata({ throwOnFailure = false } = {}) {
+    return await saveChatConditional({ throwOnFailure });
 }
 
-export async function saveChatConditional() {
+export async function saveChatConditional({ beforeGeneration = false, throwOnFailure = false } = {}) {
+    const deadline = new ChatSaveDeadline(ChatSaveDeadline.current());
+    return deadline.observe(() => writeConditionalChat(deadline, beforeGeneration), throwOnFailure);
+}
+
+async function writeConditionalChat(deadline, beforeGeneration) {
+    if (beforeGeneration && chat.some(message => unconfirmedMessages.has(message))) return false;
+    const generation = chatLoadGeneration;
+    const group = selected_group;
+    const session = deadline.session;
+    // A save can succeed for its submitted bytes while a new edit is already
+    // visible. Never use that ACK to admit a different prompt or tool turn.
+    const original = beforeGeneration && chatSnapshot(chat, chat_metadata);
     try {
-        await waitUntilCondition(() => !isChatSaving, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
+        if (isChatSaving) await waitUntilCondition(() => !isChatSaving, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
     } catch {
-        console.warn('Timeout waiting for chat to save');
-        return;
+        return deadline.fail('save_wait_timeout');
     }
 
+    if (deadline.failure || session !== ChatSaveDeadline.current() || generation !== chatLoadGeneration || group !== selected_group || chat.some(message => unconfirmedMessages.has(message))) return false;
+    if (isChatSaving) return deadline.fail('save_wait_timeout');
+    if (session?.loading) return false;
+    if (session?.saveUnknown) return deadline.fail('save_result_unknown');
+    if (session?.saveFailure !== deadline.previousFailure) return false;
     try {
         cancelDebouncedChatSave();
-
         isChatSaving = true;
-
-        if (selected_group) {
-            await saveGroupChat(selected_group, true);
-        } else {
-            await saveChat();
+        const signal = beforeGeneration ? AbortSignal.timeout(30000) : undefined;
+        if (group) {
+            if (await saveGroupChat(group, true, false, signal, deadline) === false) return false;
+        } else if (await writeChatSnapshot(deadline, { signal }) !== true || generation !== chatLoadGeneration) {
+            return false;
         }
+        if (deadline.failure || session !== ChatSaveDeadline.current()) return false;
+        if (beforeGeneration && original !== chatSnapshot(chat, chat_metadata)) return false;
 
         // Save token and prompts cache to IndexedDB storage
         saveTokenCache();
         saveItemizedPrompts();
     } catch (error) {
+        if (deadline.started) deadline.fail('save_result_unknown');
         console.error('Error saving chat', error);
+        return false;
     } finally {
         isChatSaving = false;
     }
@@ -10298,6 +11167,8 @@ export async function swipe(event, direction, { source, repeated, message = chat
      */
     function clearMessageData(message) {
         if (message.extra && typeof message.extra === 'object') {
+            delete message.extra.background_id;
+            delete message.extra.background_draft;
             delete message.extra.memory;
             delete message.extra.display_text;
             delete message.extra.media;
@@ -10507,6 +11378,7 @@ export async function swipe(event, direction, { source, repeated, message = chat
         closeMessageEditor();
     }
     if (isStreamingEnabled() && streamingProcessor) {
+        cancelBackground(streamingProcessor.abortController.signal);
         streamingProcessor.onStopStreaming();
     }
 
@@ -10803,18 +11675,16 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
 
     //Fix it; New chat doesn't create while open create character menu
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
+    const chatFileForDeletion = getCurrentChatDetails()?.sessionName;
+    // Back up the actual messages before clearing them. A rejected save must
+    // leave the local chat open and must not trigger a subsequent deletion.
+    if (deleteCurrentChat && await saveChatConditional() === false) return;
+    const version = getChatVersion();
     await clearChat({ clearData: true });
-
-    chat_file_for_del = getCurrentChatDetails()?.sessionName;
-
-    // Make it easier to find in backups
-    if (deleteCurrentChat) {
-        await saveChatConditional();
-    }
 
     if (selected_group) {
         await createNewGroupChat(selected_group);
-        if (deleteCurrentChat) await deleteGroupChat(selected_group, chat_file_for_del, { jumpToNewChat: false }); // don't jump, new chat was already created and jumped to above
+        if (deleteCurrentChat) await deleteGroupChat(selected_group, chatFileForDeletion, { jumpToNewChat: false });
     } else {
         //RossAscends: added character name to new chat filenames and replaced Date.now() with humanizedDateTime;
         chat_metadata = {};
@@ -10822,7 +11692,7 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
         $('#selected_chat_pole').val(characters[this_chid].chat);
         await getChat();
         await createOrEditCharacter(new CustomEvent('newChat'));
-        if (deleteCurrentChat) await delChat(chat_file_for_del + '.jsonl');
+        if (deleteCurrentChat && getChatVersion() && !hasChatSaveConflict()) await delChat(chatFileForDeletion + '.jsonl', version);
     }
 }
 
@@ -10834,13 +11704,16 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
  * @param {string} param.oldFileName Old name of the chat (no JSONL extension)
  * @param {string} param.newFileName New name for the chat (no JSONL extension)
  * @param {boolean} [param.loader=true] Whether to show loader during the operation
+ * @param {string} [param.version] Version seen in the listing
  */
-export async function renameGroupOrCharacterChat({ characterId, groupId, oldFileName, newFileName, loader: showLoader }) {
+export async function renameGroupOrCharacterChat({ characterId, groupId, oldFileName, newFileName, loader: showLoader, version }) {
+    const generation = chatLoadGeneration;
     const currentChatId = getCurrentChatId();
     const body = {
         is_group: !!groupId,
         avatar_url: characters[characterId]?.avatar,
         original_file: `${oldFileName}.jsonl`,
+        version: groupId ? undefined : getChatVersion(characters[characterId]?.avatar, oldFileName) ?? version,
         renamed_file: `${newFileName.trim()}.jsonl`,
     };
 
@@ -10867,6 +11740,10 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
             headers: getRequestHeaders(),
         });
 
+        if (response.status === 409) {
+            toastr.warning('聊天版本已变化，未重命名。请刷新聊天后再确认。');
+            return false;
+        }
         if (!response.ok) {
             throw new Error('Unsuccessful request.');
         }
@@ -10883,21 +11760,28 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
 
         if (groupId) {
             await renameGroupChat(groupId, oldFileName, newFileName);
-        } else if (characterId !== undefined && String(characterId) === String(this_chid) && characters[characterId]?.chat === oldFileName) {
+        } else if (generation === chatLoadGeneration && !selected_group && characterId !== undefined && String(characterId) === String(this_chid)
+            && characters[characterId]?.avatar === body.avatar_url && characters[characterId]?.chat === oldFileName) {
+            if (loadedChat?.version === body.version) {
+                loadedChat.fileName = newFileName;
+                loadedChat.version = data.version;
+            }
             characters[characterId].chat = newFileName;
             $('#selected_chat_pole').val(characters[characterId].chat);
             await createOrEditCharacter();
         }
 
-        if (currentChatId) {
+        if (groupId && currentChatId && generation === chatLoadGeneration) {
             await reloadCurrentChat();
         }
 
         const eventData = { avatarId: body.avatar_url, groupId, oldFileName: body.original_file, newFileName: body.renamed_file };
         await eventSource.emit(event_types.CHAT_RENAMED, eventData);
+        return true;
     } catch {
         await delay(500);
         await callGenericPopup('An error has occurred. Chat was not renamed.', POPUP_TYPE.TEXT);
+        return false;
     } finally {
         await loaderHandle?.hide();
     }
@@ -10907,9 +11791,11 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
  * Renames the currently selected chat.
  * @param {string} oldFileName Old name of the chat (no JSONL extension)
  * @param {string} newName New name for the chat (no JSONL extension)
+ * @param {string} [version] Version seen in the listing
  */
-export async function renameChat(oldFileName, newName) {
+export async function renameChat(oldFileName, newName, version) {
     return await renameGroupOrCharacterChat({
+        version,
         characterId: this_chid,
         groupId: selected_group,
         oldFileName: oldFileName,
@@ -11021,6 +11907,13 @@ export async function deleteCharacter(characterKey, { deleteChats = true } = {})
         }
     }
 
+    if (deleteChats && hasChatSaveConflict()) {
+        toastr.warning('请先下载冲突副本并重新打开聊天，再确认删除。');
+        return false;
+    }
+    const activeAvatar = characters[this_chid]?.avatar;
+    const activeFile = characters[this_chid]?.chat;
+    const activeVersion = getChatVersion();
     const closeChatResult = await closeCurrentChat();
     if (!closeChatResult) {
         return false;
@@ -11038,7 +11931,12 @@ export async function deleteCharacter(characterKey, { deleteChats = true } = {})
         const chid = characters.indexOf(character);
         const pastChats = await getPastCharacterChats(chid);
 
-        const msg = { avatar_url: character.avatar, delete_chats: deleteChats };
+        const msg = {
+            avatar_url: character.avatar,
+            delete_chats: deleteChats,
+            chat_versions: deleteChats ? pastChats.map(chat => character.avatar === activeAvatar && chat.file_id === activeFile && activeVersion
+                ? activeVersion : chat.version) : undefined,
+        };
 
         const response = await fetch('/api/characters/delete', {
             method: 'POST',
@@ -11047,6 +11945,10 @@ export async function deleteCharacter(characterKey, { deleteChats = true } = {})
             cache: 'no-cache',
         });
 
+        if (response.status === 409) {
+            toastr.warning('聊天版本已变化，未删除角色或聊天。请重新打开聊天后再确认。');
+            continue;
+        }
         if (!response.ok) {
             toastr.error(`${response.status} ${response.statusText}`, t`Failed to delete character`);
             continue;
@@ -11453,9 +12355,10 @@ jQuery(async function () {
      * @param {string} chatFile - The name of the chat file to delete.
      * @param {object} group - The group object if the chat is part of a group.
      * @param {boolean} [fromSlashCommand=false] - Whether the deletion was triggered from a slash command.
+     * @param {string} [version] Version seen in the listing
      * @returns {Promise<void>}
      */
-    async function handleDeleteChat(chatFile, group, fromSlashCommand = false) {
+    async function handleDeleteChat(chatFile, group, fromSlashCommand = false, version) {
         // Close past chat popup.
         $('#select_chat_cross').trigger('click');
 
@@ -11470,7 +12373,7 @@ jQuery(async function () {
             if (group) {
                 await deleteGroupChat(group, chatFile);
             } else {
-                await delChat(`${chatFile}.jsonl`);
+                await delChat(`${chatFile}.jsonl`, version);
             }
         } catch (error) {
             loaderHandle.hide();
@@ -11492,17 +12395,18 @@ jQuery(async function () {
     $(document).on('click', '.PastChat_cross', async function (e, { fromSlashCommand = false } = {}) {
         e.stopPropagation();
         const deleteFileName = $(this).attr('file_name');
+        const version = getChatVersion(characters[this_chid]?.avatar, deleteFileName) ?? $(this).closest('.select_chat_block_wrapper').data('version');
         console.debug('detected cross click for' + deleteFileName);
 
         // Skip confirmation if called from a slash command.
         if (fromSlashCommand) {
-            await handleDeleteChat(deleteFileName, selected_group, true);
+            await handleDeleteChat(deleteFileName, selected_group, true, version);
             return;
         }
 
         const result = await callGenericPopup('<h3>' + t`Delete the Chat File?` + '</h3>', POPUP_TYPE.CONFIRM);
         if (result === POPUP_RESULT.AFFIRMATIVE) {
-            await handleDeleteChat(deleteFileName, selected_group, false);
+            await handleDeleteChat(deleteFileName, selected_group, false, version);
         }
     });
 
@@ -11662,6 +12566,7 @@ jQuery(async function () {
     $(document).on('click', '.renameChatButton', async function (e) {
         e.stopPropagation();
         const oldFileName = $(this).closest('.select_chat_block_wrapper').find('.select_chat_block_filename').text();
+        const version = $(this).closest('.select_chat_block_wrapper').data('version');
 
         const popupText = await renderTemplateAsync('chatRename');
         const newName = await callGenericPopup(popupText, POPUP_TYPE.INPUT, oldFileName);
@@ -11671,7 +12576,7 @@ jQuery(async function () {
             return;
         }
 
-        await renameChat(oldFileName, newName);
+        await renameChat(oldFileName, newName, version);
 
         await delay(250);
         $('#option_select_chat').trigger('click');
@@ -12640,12 +13545,8 @@ jQuery(async function () {
         $('#char-management-dropdown').prop('selectedIndex', 0);
     });
 
-    $(window).on('beforeunload', () => {
+    $(window).on('pagehide', () => {
         cancelTtsPlay();
-        if (streamingProcessor) {
-            console.log('Page reloaded. Aborting streaming...');
-            streamingProcessor.onStopStreaming();
-        }
     });
 
 
@@ -12771,7 +13672,7 @@ jQuery(async function () {
     await firstLoadInit();
 
     window.addEventListener('beforeunload', (e) => {
-        if (isChatSaving || this_edit_mes_id >= 0) {
+        if (isChatSaving || this_edit_mes_id >= 0 || hasChatSaveConflict() || document.getElementById('send_textarea')?.value) {
             e.preventDefault();
             e.returnValue = true;
         }

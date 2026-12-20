@@ -1,4 +1,5 @@
-import { Readable } from 'node:stream';
+import { checkGeneration, withBackgroundGeneration } from '../../background-generation.js';
+import { markProviderFailure, sendTextCompletion } from './completion-result.js';
 import fetch from 'node-fetch';
 import express from 'express';
 import _ from 'lodash';
@@ -20,54 +21,44 @@ import { createHash } from 'node:crypto';
 export const router = express.Router();
 
 /**
- * Special boy's steaming routine. Wrap this abomination into proper SSE stream.
+ * Convert Ollama NDJSON to SSE. A closed socket alone is not a completion.
  * @param {import('node-fetch').Response} jsonStream JSON stream
  * @param {import('express').Request} request Express request
  * @param {import('express').Response} response Express response
  * @returns {Promise<any>} Nothing valuable
  */
 async function parseOllamaStream(jsonStream, request, response) {
+    if (!jsonStream.ok) return forwardFetchResponse(jsonStream, response);
+    if (!jsonStream.body) return response.status(500).send({ error: true });
+    const body = jsonStream.body;
+    const cancel = () => body.destroy();
+    request.socket.once('close', cancel);
     try {
-        if (!jsonStream.body) {
-            throw new Error('No body in the response');
+        let done = false;
+        let partial = '';
+        const consume = line => {
+            if (!line.trim()) return;
+            const json = JSON.parse(line);
+            if (json.error || done) throw new Error('Invalid Ollama stream');
+            done = json.done === true;
+            const chunk = { choices: [{ text: json.response || '', thinking: json.thinking || '' }] };
+            response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        };
+        body.setEncoding('utf8');
+        for await (const data of body) {
+            const lines = (partial + data).split('\n');
+            partial = lines.pop();
+            for (const line of lines) consume(line);
         }
-
-        let partialData = '';
-        jsonStream.body.on('data', (data) => {
-            const chunk = data.toString();
-            partialData += chunk;
-            while (true) {
-                let json;
-                try {
-                    json = JSON.parse(partialData);
-                } catch (e) {
-                    break;
-                }
-                const text = json.response || '';
-                const thinking = json.thinking || '';
-                const chunk = { choices: [{ text, thinking }] };
-                response.write(`data: ${JSON.stringify(chunk)}\n\n`);
-                partialData = '';
-            }
-        });
-
-        request.socket.on('close', function () {
-            if (jsonStream.body instanceof Readable) jsonStream.body.destroy();
-            response.end();
-        });
-
-        jsonStream.body.on('end', () => {
-            console.info('Streaming request finished');
-            response.write('data: [DONE]\n\n');
-            response.end();
-        });
-    } catch (error) {
-        console.error('Error forwarding streaming response:', error);
-        if (!response.headersSent) {
-            return response.status(500).send({ error: true });
-        } else {
-            return response.end();
-        }
+        consume(partial);
+        if (!done) throw new Error('Incomplete Ollama stream');
+        response.end('data: [DONE]\n\n');
+    } catch {
+        if (response.headersSent) response.destroy();
+        else response.status(502).send({ error: true });
+    } finally {
+        request.socket.off('close', cancel);
+        body.destroy();
     }
 }
 
@@ -269,7 +260,7 @@ router.post('/props', async function (request, response) {
     }
 });
 
-router.post('/generate', async function (request, response) {
+router.post('/generate', checkGeneration, withBackgroundGeneration(async function (request, response) {
     if (!request.body) return response.sendStatus(400);
 
     try {
@@ -326,6 +317,7 @@ router.post('/generate', async function (request, response) {
         const args = {
             method: 'POST',
             body: JSON.stringify(request.body),
+            redirect: 'error',
             headers: { 'Content-Type': 'application/json' },
             signal: controller.signal,
             timeout: 0,
@@ -398,16 +390,13 @@ router.post('/generate', async function (request, response) {
             });
         }
 
+        const completionsReply = await fetch(url, args);
+        markProviderFailure(completionsReply, response);
         if (request.body.api_type === TEXTGEN_TYPES.OLLAMA && request.body.stream) {
-            const stream = await fetch(url, args);
-            parseOllamaStream(stream, request, response);
+            await parseOllamaStream(completionsReply, request, response);
         } else if (request.body.stream) {
-            const completionsStream = await fetch(url, args);
-            // Pipe remote SSE stream to Express response
-            await forwardFetchResponse(completionsStream, response);
+            await forwardFetchResponse(completionsReply, response);
         } else {
-            const completionsReply = await fetch(url, args);
-
             if (completionsReply.ok) {
                 /** @type {any} */
                 const data = await completionsReply.json();
@@ -418,7 +407,7 @@ router.post('/generate', async function (request, response) {
                     data.choices = (data?.choices || []).map(choice => ({ text: choice?.message?.content || choice.text, logprobs: choice?.logprobs, index: choice?.index }));
                 }
 
-                return response.send(data);
+                return sendTextCompletion(response, data, apiType);
             } else {
                 const text = await completionsReply.text();
                 const errorBody = { error: true, status: completionsReply.status, response: text };
@@ -438,7 +427,7 @@ router.post('/generate', async function (request, response) {
             ? response.send(value)
             : response.end();
     }
-});
+}));
 
 const ollama = express.Router();
 

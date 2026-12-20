@@ -1,9 +1,10 @@
 /* eslint-disable dot-notation */
+import { checkGeneration, generationPaused, withBackgroundGeneration } from '../../background-generation.js';
+import { markProviderFailure, sendChatCompletion, unknownCompletion } from './completion-result.js';
 import { createHmac } from 'node:crypto';
 import process from 'node:process';
-import util from 'node:util';
 import express from 'express';
-import fetch, { FetchError } from 'node-fetch';
+import nodeFetch, { FetchError } from 'node-fetch';
 import urlJoin from 'url-join';
 
 import {
@@ -436,7 +437,7 @@ async function sendClaudeRequest(request, response) {
 
             // Wrap it back to OAI format + save the original content
             const reply = { choices: [{ 'message': { 'content': responseText } }], content: generateResponseJson.content };
-            return response.send(reply);
+            return sendChatCompletion(response, reply, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error(color.red(`Error communicating with Claude: ${error}\n${divider}`));
@@ -667,7 +668,7 @@ async function sendMakerSuiteRequest(request, response) {
     }
 
     const body = getGeminiBody();
-    console.debug(`${apiName} request:`, body);
+    console.debug(`${apiName} request (stream=${Boolean(stream)})`);
 
     try {
         const controller = new AbortController();
@@ -772,30 +773,19 @@ async function sendMakerSuiteRequest(request, response) {
             const generateResponseJson = await generateResponse.json();
 
             const candidates = generateResponseJson?.candidates;
-            if (!candidates || candidates.length === 0) {
-                let message = `${apiName} API returned no candidate`;
-                console.warn(message, generateResponseJson);
-                if (generateResponseJson?.promptFeedback?.blockReason) {
-                    message += `\nPrompt was blocked due to : ${generateResponseJson.promptFeedback.blockReason}`;
-                }
-                return response.send({ error: { message } });
+            if (!Array.isArray(candidates) || !candidates[0]) {
+                console.warn(`${apiName} API returned no candidate`);
+                return unknownCompletion(response);
             }
 
             const responseContent = candidates[0].content ?? candidates[0].output;
-            const functionCall = (candidates?.[0]?.content?.parts ?? []).some(part => part.functionCall);
-            const inlineData = (candidates?.[0]?.content?.parts ?? []).some(part => part.inlineData);
-            console.debug(`${apiName} response:`, util.inspect(generateResponseJson, { depth: 5, colors: true }));
+            console.debug(`${apiName} response (candidates=${candidates.length})`);
 
             const responseText = typeof responseContent === 'string' ? responseContent : responseContent?.parts?.filter(part => !part.thought)?.map(part => part.text)?.join('\n\n');
-            if (!responseText && !functionCall && !inlineData) {
-                let message = `${apiName} Candidate text empty`;
-                console.warn(message, generateResponseJson);
-                return response.send({ error: { message } });
-            }
 
             // Wrap it back to OAI format (responseContent includes thought signatures in parts array)
             const reply = { choices: [{ 'message': { 'content': responseText } }], responseContent };
-            return response.send(reply);
+            return sendChatCompletion(response, reply, request.body.chat_completion_source);
         }
     } catch (error) {
         if (useVertexAi && error instanceof FetchError && error.type === 'system' && !response.headersSent) {
@@ -879,8 +869,7 @@ async function sendAI21Request(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('AI21 response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with AI21 API: ', error);
@@ -969,8 +958,7 @@ async function sendMistralAIRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('MistralAI response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with MistralAI API: ', error);
@@ -1069,8 +1057,7 @@ async function sendCohereRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('Cohere response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with Cohere API: ', error);
@@ -1181,8 +1168,7 @@ async function sendDeepSeekRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('DeepSeek response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with DeepSeek API: ', error);
@@ -1287,8 +1273,7 @@ async function sendXaiRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('xAI response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with xAI API: ', error);
@@ -1392,8 +1377,7 @@ async function sendAimlapiRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('AI/ML API response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with AI/ML API: ', error);
@@ -1504,8 +1488,7 @@ async function sendElectronHubRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('Electron Hub response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with Electron Hub: ', error);
@@ -1605,8 +1588,7 @@ async function sendChutesRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('Chutes response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with Chutes: ', error);
@@ -1686,8 +1668,7 @@ async function sendMinimaxRequest(request, response) {
                 return response.status(500).send(errorJson);
             }
             const generateResponseJson = await generateResponse.json();
-            console.debug('MiniMax response:', generateResponseJson);
-            return response.send(generateResponseJson);
+            return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
         console.error('Error communicating with MiniMax: ', error);
@@ -1777,8 +1758,7 @@ async function sendAzureOpenAIRequest(request, response) {
         if (fetchResponse.ok) {
             /** @type {any} */
             const json = await fetchResponse.json();
-            console.debug('Azure OpenAI response:', json);
-            return response.send(json);
+            return sendChatCompletion(response, json, request.body.chat_completion_source);
         }
 
         const text = await fetchResponse.text();
@@ -1792,9 +1772,17 @@ async function sendAzureOpenAIRequest(request, response) {
     }
 }
 
+// A 307/308 redirect would automatically repeat a potentially billed POST.
+/** @type {typeof nodeFetch} */
+const fetch = (url, options) => String(options?.method).toUpperCase() === 'POST'
+    ? nodeFetch(url, { ...options, redirect: 'error' })
+    : nodeFetch(url, options);
+
 export const router = express.Router();
 
-router.post('/status', async function (request, statusResponse) {
+// The Azure status probe also submits a short completion to the deployment.
+router.post('/status', (req, res, next) => req.body?.chat_completion_source === CHAT_COMPLETION_SOURCES.AZURE_OPENAI
+    ? checkGeneration(req, res, next) : next(), async function (request, statusResponse) {
     try {
         if (!request.body) return statusResponse.sendStatus(400);
 
@@ -2000,6 +1988,11 @@ router.post('/status', async function (request, statusResponse) {
                     max_completion_tokens: 5,
                 };
 
+                // The read-only model lookup can outlive the page or a maintenance transition.
+                if (statusResponse.destroyed) return;
+                if (generationPaused()) {
+                    return statusResponse.status(503).json({ error: { code: 'generation_maintenance', message: '正在维护，未发送 Azure 模型探测。' } });
+                }
                 const modelRequest = await fetch(chatUrl, {
                     method: 'POST',
                     headers: { 'api-key': apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json' },
@@ -2258,7 +2251,7 @@ router.post('/bias', async function (request, response) {
     }
 });
 
-router.post('/generate', async function (request, response) {
+router.post('/generate', checkGeneration, withBackgroundGeneration(async function (request, response) {
     try {
         if (!request.body) return response.status(400).send({ error: true });
 
@@ -2706,6 +2699,7 @@ router.post('/generate', async function (request, response) {
         console.debug('Chat Completion request:', requestBody);
 
         const fetchResponse = await fetch(endpointUrl, config);
+        markProviderFailure(fetchResponse, response);
 
         if (request.body.stream) {
             console.info('Streaming request in progress');
@@ -2715,8 +2709,7 @@ router.post('/generate', async function (request, response) {
         if (fetchResponse.ok) {
             /** @type {any} */
             const json = await fetchResponse.json();
-            console.debug('Chat Completion response:', json);
-            return response.send(json);
+            return sendChatCompletion(response, json, request.body.chat_completion_source);
         } else {
             const responseText = await fetchResponse.text();
             const errorData = tryParse(responseText);
@@ -2745,7 +2738,7 @@ router.post('/generate', async function (request, response) {
             response.end();
         }
     }
-});
+}));
 
 const multimodalModels = express.Router();
 

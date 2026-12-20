@@ -1,9 +1,11 @@
+import { checkGeneration, withBackgroundGeneration } from '../background-generation.js';
 import util from 'node:util';
 import { Buffer } from 'node:buffer';
 
 import fetch from 'node-fetch';
 import express from 'express';
 
+import { markProviderFailure, unknownCompletion } from './backends/completion-result.js';
 import { readSecret, SECRET_KEYS } from './secrets.js';
 import { readAllChunks, extractFileFromZipBuffer, forwardFetchResponse } from '../util.js';
 
@@ -164,7 +166,7 @@ router.post('/status', async function (req, res) {
     }
 });
 
-router.post('/generate', async function (req, res) {
+router.post('/generate', checkGeneration, withBackgroundGeneration(async function (req, res) {
     if (!req.body) return res.sendStatus(400);
 
     const api_key_novel = readSecret(req.user.directories, SECRET_KEYS.NOVEL);
@@ -266,8 +268,9 @@ router.post('/generate', async function (req, res) {
     try {
         const baseURL = (req.body.model.includes('kayra') || req.body.model.includes('erato')) ? TEXT_NOVELAI : API_NOVELAI;
         const url = req.body.streaming ? `${baseURL}/ai/generate-stream` : `${baseURL}/ai/generate`;
-        const response = await fetch(url, { method: 'POST', ...args });
+        const response = await fetch(url, { method: 'POST', redirect: 'error', ...args });
 
+        markProviderFailure(response, res);
         if (req.body.streaming) {
             // Pipe remote SSE stream to Express response
             await forwardFetchResponse(response, res);
@@ -289,13 +292,13 @@ router.post('/generate', async function (req, res) {
 
             /** @type {any} */
             const data = await response.json();
-            console.info('NovelAI Output', data?.output);
+            if (data?.error || typeof data?.output !== 'string' || !data.output.trim()) return unknownCompletion(res);
             return res.send(data);
         }
     } catch (error) {
         return res.send({ error: true });
     }
-});
+}));
 
 router.post('/generate-image', async (request, response) => {
     if (!request.body) {

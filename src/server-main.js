@@ -22,12 +22,15 @@ import './fetch-patch.js';
 import { serverDirectory } from './server-directory.js';
 
 import { serverEvents, EVENT_NAMES } from './server-events.js';
+import { generationPing, generationProtocol, recoverBackgroundJobs } from './background-generation.js';
 import { loadPlugins } from './plugin-loader.js';
 import {
     initUserStorage,
     getCookieSecret,
     getCookieSessionName,
     ensurePublicDirectoriesExist,
+    getAllUserHandles,
+    getUserDirectories,
     getUserDirectoriesList,
     migrateSystemPrompts,
     migrateUserData,
@@ -101,6 +104,7 @@ http.globalAgent = new http.Agent({ keepAlive: cliArgs.enableKeepAlive });
 https.globalAgent = new https.Agent({ keepAlive: cliArgs.enableKeepAlive });
 
 const app = express();
+app.set('query parser', 'extended');
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
@@ -198,6 +202,7 @@ if (!cliArgs.disableCsrf) {
     app.get('/csrf-token', (req, res) => {
         res.json({
             'token': csrfSyncProtection.generateToken(req),
+            generationProtocol, serverTime: Date.now(),
         });
     });
 
@@ -211,6 +216,7 @@ if (!cliArgs.disableCsrf) {
     app.get('/csrf-token', (req, res) => {
         res.json({
             'token': 'disabled',
+            generationProtocol, serverTime: Date.now(),
         });
     });
 }
@@ -228,7 +234,7 @@ app.get('/', cacheBuster.middleware, (request, response) => {
 });
 
 // Callback endpoint for OAuth PKCE flows (e.g. OpenRouter)
-app.get('/callback/:source?', (request, response) => {
+app.get('/callback{/:source}', (request, response) => {
     const source = request.params.source;
     const query = request.url.split('?')[1];
     const searchParams = new URLSearchParams();
@@ -274,13 +280,13 @@ app.post('/api/ping', (request, response) => {
         request.session.touch = Date.now();
     }
 
-    response.sendStatus(204);
+    generationPing(request, response);
 });
 
 if (cliArgs.enableCorsProxy) {
-    app.use('/proxy/:url(*)', corsProxyMiddleware);
+    app.use('/proxy/{*url}', corsProxyMiddleware);
 } else {
-    app.use('/proxy/:url(*)', async (_, res) => {
+    app.use('/proxy/{*url}', async (_, res) => {
         const message = 'CORS proxy is disabled. Enable it in config.yaml or use the --corsProxy flag.';
         console.log(message);
         res.status(404).send(message);
@@ -531,6 +537,11 @@ initUserStorage(globalThis.DATA_ROOT)
     .then(migrateSystemPrompts)
     .then(migratePublicOverrides)
     .then(verifySecuritySettings)
+    .then(async () => {
+        for (const handle of await getAllUserHandles()) {
+            await recoverBackgroundJobs({ profile: { handle }, directories: getUserDirectories(handle) });
+        }
+    })
     .then(preSetupTasks)
     .then(apply404Middleware)
     .then(() => new ServerStartup(app, cliArgs).start())

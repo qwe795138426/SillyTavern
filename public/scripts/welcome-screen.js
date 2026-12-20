@@ -412,7 +412,8 @@ async function sendWelcomePanel(chats, expand = false) {
                 const groupId = chatItem.getAttribute('data-group');
                 const fileName = chatItem.getAttribute('data-file');
                 if (avatarId && fileName) {
-                    void renameRecentCharacterChat(avatarId, fileName);
+                    const version = chats.find(c => c.avatar === avatarId && c.chat_name === fileName)?.version;
+                    void renameRecentCharacterChat(avatarId, fileName, version);
                 }
                 if (groupId && fileName) {
                     void renameRecentGroupChat(groupId, fileName);
@@ -430,7 +431,8 @@ async function sendWelcomePanel(chats, expand = false) {
                 const groupId = chatItem.getAttribute('data-group');
                 const fileName = chatItem.getAttribute('data-file');
                 if (avatarId && fileName) {
-                    void deleteRecentCharacterChat(avatarId, fileName);
+                    const version = chats.find(c => c.avatar === avatarId && c.chat_name === fileName)?.version;
+                    void deleteRecentCharacterChat(avatarId, fileName, version);
                 }
                 if (groupId && fileName) {
                     void deleteRecentGroupChat(groupId, fileName);
@@ -530,8 +532,9 @@ async function openRecentGroupChat(groupId, fileName) {
  * Renames a recent character chat.
  * @param {string} avatarId Avatar file name
  * @param {string} fileName Chat file name
+ * @param {string} version Listed chat version
  */
-async function renameRecentCharacterChat(avatarId, fileName) {
+async function renameRecentCharacterChat(avatarId, fileName, version) {
     const characterId = characters.findIndex(x => x.avatar === avatarId);
     if (characterId === -1) {
         console.error(`Character not found for avatar ID: ${avatarId}`);
@@ -544,12 +547,14 @@ async function renameRecentCharacterChat(avatarId, fileName) {
             console.log('No new name provided, aborting');
             return;
         }
-        await renameGroupOrCharacterChat({
+        const renamed = await renameGroupOrCharacterChat({
             characterId: String(characterId),
+            version,
             oldFileName: fileName,
             newFileName: newName,
             loader: false,
         });
+        if (!renamed) return;
         await updateRemoteChatName(characterId, newName);
         await refreshWelcomeScreen();
         toastr.success(t`Chat renamed.`);
@@ -595,8 +600,9 @@ async function renameRecentGroupChat(groupId, fileName) {
  * Deletes a recent character chat.
  * @param {string} avatarId Avatar file name
  * @param {string} fileName Chat file name
+ * @param {string} version Listed chat version
  */
-async function deleteRecentCharacterChat(avatarId, fileName) {
+async function deleteRecentCharacterChat(avatarId, fileName, version) {
     const characterId = characters.findIndex(x => x.avatar === avatarId);
     if (characterId === -1) {
         console.error(`Character not found for avatar ID: ${avatarId}`);
@@ -608,7 +614,7 @@ async function deleteRecentCharacterChat(avatarId, fileName) {
             console.log('Deletion cancelled by user');
             return;
         }
-        await deleteCharacterChatByName(String(characterId), fileName);
+        if (await deleteCharacterChatByName(String(characterId), fileName, version) === false) return;
         await refreshWelcomeScreen();
         toastr.success(t`Chat deleted.`);
     } catch (error) {
@@ -745,6 +751,7 @@ async function openRecentChatsSettingsPopup() {
  *
  * @typedef {object} RecentChat
  * @property {string} file_name Name of the chat file
+ * @property {string} [version] Listed single chat version
  * @property {string} chat_name Name of the chat (without extension)
  * @property {string} file_size Size of the chat file
  * @property {number} chat_items Number of items in the chat

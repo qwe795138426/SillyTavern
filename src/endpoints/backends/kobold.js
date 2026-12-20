@@ -1,14 +1,16 @@
+import { checkGeneration, withBackgroundGeneration } from '../../background-generation.js';
 import fs from 'node:fs';
 import express from 'express';
 import fetch from 'node-fetch';
 
-import { forwardFetchResponse, delay } from '../../util.js';
+import { markProviderFailure, unknownCompletion } from './completion-result.js';
+import { forwardFetchResponse } from '../../util.js';
 import { getOverrideHeaders, setAdditionalHeaders, setAdditionalHeadersByType } from '../../additional-headers.js';
 import { TEXTGEN_TYPES } from '../../constants.js';
 
 export const router = express.Router();
 
-router.post('/generate', async function (request, response_generate) {
+router.post('/generate', checkGeneration, withBackgroundGeneration(async function (request, response_generate) {
     if (!request.body) return response_generate.sendStatus(400);
 
     if (request.body.api_server.indexOf('localhost') != -1) {
@@ -90,55 +92,26 @@ router.post('/generate', async function (request, response_generate) {
         signal: controller.signal,
     };
 
-    const MAX_RETRIES = 50;
-    const delayAmount = 2500;
-    for (let i = 0; i < MAX_RETRIES; i++) {
-        try {
-            const url = request.body.streaming ? `${request.body.api_server}/extra/generate/stream` : `${request.body.api_server}/v1/generate`;
-            const response = await fetch(url, { method: 'POST', ...args });
-
-            if (request.body.streaming) {
-                // Pipe remote SSE stream to Express response
-                await forwardFetchResponse(response, response_generate);
-                return;
-            } else {
-                if (!response.ok) {
-                    const errorText = await response.text();
-                    console.warn(`Kobold returned error: ${response.status} ${response.statusText} ${errorText}`);
-
-                    try {
-                        const errorJson = JSON.parse(errorText);
-                        const message = errorJson?.detail?.msg || errorText;
-                        return response_generate.status(400).send({ error: { message } });
-                    } catch {
-                        return response_generate.status(400).send({ error: { message: errorText } });
-                    }
-                }
-
-                const data = await response.json();
-                console.debug('Endpoint response:', data);
-                return response_generate.send(data);
-            }
-        } catch (error) {
-            // response
-            switch (error?.status) {
-                case 403:
-                case 503: // retry in case of temporary service issue, possibly caused by a queue failure?
-                    console.warn(`KoboldAI is busy. Retry attempt ${i + 1} of ${MAX_RETRIES}...`);
-                    await delay(delayAmount);
-                    break;
-                default:
-                    if ('status' in error) {
-                        console.error('Status Code from Kobold:', error.status);
-                    }
-                    return response_generate.send({ error: true });
-            }
+    try {
+        const url = request.body.streaming ? `${request.body.api_server}/extra/generate/stream` : `${request.body.api_server}/v1/generate`;
+        const response = await fetch(url, { method: 'POST', redirect: 'error', ...args });
+        markProviderFailure(response, response_generate);
+        if (request.body.streaming) return await forwardFetchResponse(response, response_generate);
+        if (!response.ok) {
+            const errorText = await response.text();
+            let message = errorText;
+            try { message = JSON.parse(errorText)?.detail?.msg || errorText; } catch { /* Plain text error. */ }
+            return response_generate.status(400).send({ error: { message } });
         }
+        const data = await response.json();
+        const reply = data?.results?.[0]?.text;
+        if (data?.error || typeof reply !== 'string' || !reply.trim()) return unknownCompletion(response_generate);
+        return response_generate.send(data);
+    } catch {
+        // The provider may have processed the POST. Never submit it twice.
+        return response_generate.send({ error: true });
     }
-
-    console.error('Max retries exceeded. Giving up.');
-    return response_generate.send({ error: true });
-});
+}));
 
 router.post('/status', async function (request, response) {
     if (!request.body) return response.sendStatus(400);

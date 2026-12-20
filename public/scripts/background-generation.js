@@ -1,0 +1,621 @@
+import { subscribeBackgroundPolling } from './util/background-polling.js';
+import { effectInput } from './util/background-effect-input.js';
+import { sha256 } from '../lib.js';
+import { characters, this_chid, chat, chat_metadata, main_api, getChatVersion, hasChatSaveConflict, getGeneratingApi, getGeneratingModel, getRequestHeaders, isGenerating, captureChatSession, syncRemoteChat } from '../script.js';
+import { selected_group } from './group-chats.js';
+import { eventSource, event_types } from './events.js';
+import { accountStorage } from './util/AccountStorage.js';
+import { uuidv4 } from './utils.js';
+
+import { runtimeEvents } from './util/runtime-bus.js';
+const endpoint = '/api/background-generation';
+let current;
+let watchClock;
+let initialized = false;
+let revision = 0;
+let interrupted;
+let polling;
+let scheduling;
+let pageEpoch = 0;
+
+/** Optional page-local adapter. Register its disposer with the owning v1 service. */
+export function installBackgroundScheduling({ scheduler, getAccount, subscribe }) {
+    const account = getAccount();
+    if (!account || scheduling || current) throw new Error('Cannot change background scheduling');
+    const binding = { scheduler, account, owns: () => getAccount() === account };
+    scheduling = binding;
+    if (polling && watchClock.active) watch();
+    const close = subscribe?.(account, () => {
+        if (scheduling === binding && binding.owns() && !pageSuspended && !document.hidden) watch();
+    });
+    return () => {
+        if (scheduling !== binding) return;
+        scheduling = undefined;
+        close?.();
+        if (polling && !pageSuspended && !document.hidden) watch();
+    };
+}
+
+// These hooks are deliberately separate from message/render/generation events.
+// Only the server can authorize work on an actually committed generation.
+const effects = new Map();
+let ordinaryTriggers = new WeakMap();
+const processing = new WeakSet();
+const warned = new WeakSet();
+let effectTimer;
+let pageSuspended = false;
+const replyCacheLimit = 1024 * 1024; // UTF-16 code units, at most one entry
+let cachedReply;
+
+export function inspectBackgroundEffects() {
+    return { registered: effects.size, timers: Number(!!effectTimer), cached: cachedReply?.input.length ?? 0, limit: replyCacheLimit };
+}
+
+export function registerBackgroundEffect(op, enabled, run) {
+    const handler = { enabled, run, key: Symbol() };
+    effects.set(op, handler);
+    scheduleEffects();
+    return () => {
+        if (effects.get(op) !== handler) return;
+        effects.delete(op);
+        cachedReply = undefined;
+        const queued = ordinaryTriggers.get(chat.at(-1));
+        queued?.ops.delete(op);
+        effectTimer?.queued?.ops.delete(op);
+        if (!effects.size || (effectTimer?.queued && !effectTimer.queued.ops.size)) {
+            clearEffectTimer();
+            cachedReply = undefined;
+        }
+    };
+}
+
+function configuredEffects() {
+    const names = [];
+    for (const [op, handler] of effects) {
+        try { if (handler.enabled()) names.push(op); } catch { console.warn('Background plugin configuration unavailable'); }
+    }
+    return names;
+}
+
+function replyHash() {
+    // Rebuild the exact server input on every check, including after awaits.
+    // Message and swipe objects can be edited in place without a version bump.
+    const input = JSON.stringify(effectInput(chat, chat_metadata.integrity));
+    if (input.length > replyCacheLimit) {
+        cachedReply = undefined;
+        return sha256(input);
+    }
+    if (cachedReply?.input !== input) cachedReply = { input, hash: sha256(input) };
+    return cachedReply.hash;
+}
+
+function localMessageKey(messages) {
+    const text = JSON.stringify(messages.map(message => ({ ...message, variables: undefined, variables_initialized: undefined })));
+    return text.length > replyCacheLimit ? sha256(text) : text;
+}
+
+// The wire digest intentionally coalesces inactive swipes for billing. It
+// cannot establish local ownership: pin all candidates and extra separately,
+// and require the host's exact acknowledged snapshot at execution boundaries.
+function captureEffectOwner() {
+    const binding = scheduling;
+    const load = captureChatSession('load');
+    const confirmed = captureChatSession('confirmed');
+    const last = chat.at(-1);
+    const statusData = () => JSON.stringify(last.variables?.[last.swipe_id ?? 0]?.anima_data ?? last.variables?.anima_data);
+    let status = statusData();
+    let expected = localMessageKey(chat);
+    const matches = () => load() && binding === scheduling && (!binding || binding.owns()) && chat.at(-1) === last && status === statusData() && localMessageKey(chat) === expected;
+    return {
+        matches,
+        confirmed: () => matches() && confirmed(),
+        // Authorize exactly the status renderer's suffix on this active swipe.
+        // No other row/extra/candidate change can piggyback on the save.
+        status(data) {
+            const suffix = `\n\n{{ANIMA_STATUS::${chat.length - 1}}}`;
+            const mes = last.mes.endsWith(suffix) ? last.mes : last.mes + suffix;
+            const next = { ...last, mes };
+            if (Array.isArray(last.swipes)) {
+                const index = last.swipe_id ?? 0;
+                if (last.swipes[index] !== last.mes) throw new Error('Changed candidate');
+                next.swipes = last.swipes.with(index, mes);
+            }
+            expected = localMessageKey(chat.with(-1, next));
+            status = JSON.stringify(data);
+            return mes;
+        },
+    };
+}
+
+// Render, generation-ended and extension debounce timers can all observe the
+// same turn. Only live listeners enqueue ordinary work. A load/registration
+// alone must never opt an old chat into billing.
+export function schedulePluginEffects(message, ops) {
+    if (!target()) return false;
+    // Rejected triggers in a supported chat must not fall back to a direct model call.
+    if (!message || message !== chat.at(-1) || message.is_system) return true;
+    if (!effects.size || message.extra?.background_id || message.extra?.background_draft || hasChatSaveConflict()) return true;
+    const reply = replyHash();
+    let queued = ordinaryTriggers.get(message);
+    if (queued?.reply !== reply || !queued.owner.matches()) {
+        queued = { reply, owner: captureEffectOwner(), ops: new Map(), claimRetries: 0 };
+        // Only the current turn may own a queued snapshot. Don't retain an
+        // entire prefix for every previous message still reachable in chat.
+        ordinaryTriggers = new WeakMap([[message, queued]]);
+    }
+    for (const op of ops) {
+        if (message.is_user && ['anima.status', 'memory.table'].includes(op)) continue;
+        try {
+            const handler = effects.get(op);
+            if (handler?.enabled()) queued.ops.set(op, handler.key);
+        } catch { console.warn('Plugin configuration unavailable'); }
+    }
+    scheduleEffects();
+    return true;
+}
+
+function clearEffectTimer() {
+    if (!effectTimer) return;
+    clearTimeout(effectTimer.id);
+    effectTimer = undefined;
+}
+
+function scheduleEffects(delay = 1000) {
+    const last = chat.at(-1);
+    const backgroundId = last?.extra?.background_id;
+    const queued = backgroundId ? undefined : ordinaryTriggers.get(last);
+    if (queued) {
+        for (const [op, key] of queued.ops) {
+            if (effects.get(op)?.key !== key) queued.ops.delete(op);
+        }
+    }
+    if (pageSuspended || !effects.size || (!backgroundId && !queued?.ops.size) || last.extra?.background_draft || processing.has(last)) {
+        if (!processing.has(last)) cachedReply = undefined;
+        clearEffectTimer();
+        return;
+    }
+    // Duplicate listeners share one wake-up. Don't postpone it or shorten a
+    // pending claim retry. A new input gets a new queue and its own deadline.
+    if (effectTimer?.last === last && effectTimer.queued === queued && effectTimer.backgroundId === backgroundId) return;
+    clearEffectTimer();
+    const owner = queued?.owner ?? captureEffectOwner();
+    const id = setTimeout(() => {
+        effectTimer = undefined;
+        if (chat.at(-1) === last && owner.matches()) return processBackgroundEffects(owner);
+    }, delay);
+    effectTimer = { id, last, queued, backgroundId };
+}
+
+export async function processBackgroundEffects(timerOwner = undefined) {
+    const dest = target();
+    const last = chat.at(-1);
+    const ordinary = !last?.extra?.background_id;
+    const queued = ordinary && ordinaryTriggers.get(last);
+    const allowed = () => ordinary ? ordinaryTriggers.get(last) === queued : accountStorage.getItem('background_generation') !== 'false';
+    if (!dest || !effects.size || !last || (ordinary && !queued?.ops.size) || last.extra?.background_draft || (last.is_user && !ordinary) || last.is_system
+        || !getChatVersion() || hasChatSaveConflict() || processing.has(last) || !allowed()) return;
+    if (effectTimer?.last === last) clearEffectTimer();
+    const reply = replyHash();
+    if (ordinary && queued.reply !== reply) {
+        cachedReply = undefined;
+        return;
+    }
+    if (ordinary && isGenerating()) return scheduleEffects();
+    const owner = ordinary ? queued.owner : timerOwner ?? captureEffectOwner();
+    const epoch = pageEpoch;
+    if (pageSuspended) return;
+    if (!owner.confirmed()) {
+        // A live render may precede its ACK. Wait only for this exact input;
+        // no request (including claim) has been made at this point.
+        if (ordinary && owner.matches() && queued.claimRetries < 3) scheduleEffects(1000 * 2 ** queued.claimRetries++);
+        return;
+    }
+    const index = chat.length - 1;
+    const valid = () => owner.confirmed() && target()?.avatar === dest.avatar && target()?.file === dest.file && chat[index] === last && chat.at(-1) === last
+        && !last.extra?.background_draft && (ordinary || !last.is_user) && !last.is_system && !hasChatSaveConflict() && !!getChatVersion()
+        && allowed() && replyHash() === reply;
+    // Registration keys are extension input. Never echo them in diagnostics or HTML toasts.
+    const label = op => op === 'anima.status' ? 'Anima 自动状态' : op === 'anima.summary' ? 'Anima 总结' : '后台插件';
+    const warn = op => {
+        if (warned.has(last)) return;
+        warned.add(last);
+        toastr.warning(`${label(op)} 的目标或执行结果无法确认。已停止自动重发，请核对聊天、插件记录和用量。`, undefined, { timeOut: 0, closeButton: true });
+    };
+    let revisit;
+    processing.add(last);
+    try {
+        for (const [op, handler] of [...effects]) {
+            if (!valid()) return;
+            if (effects.get(op) !== handler) continue;
+            if (ordinary && (queued.ops.get(op) !== handler.key || !queued.ops.delete(op))) continue;
+            let token, settled, phase;
+            let started = false, startRequested = false, issued = false, closed = false, prepared = false, scheduled = false;
+            const binding = scheduling;
+            const rpc = async (action, range = undefined) => {
+                if (!valid()) throw new Error('Changed reply');
+                const result = await fetch(endpoint + '/effects', {
+                    method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
+                    body: JSON.stringify({ ...dest, op, reply, token, action, range, phase, ordinary, version: getChatVersion() }),
+                });
+                if (!result.ok) throw new Error('Receipt unavailable');
+                const data = await result.json();
+                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
+                if (!valid() || (data.state === 'stale' && action !== 'claim')) throw new Error('Changed reply');
+                return data;
+            };
+            const current = () => !closed && epoch === pageEpoch && !pageSuspended && valid() && effects.get(op) === handler && handler.enabled()
+                && (!phase || (binding && binding === scheduling && binding.owns()));
+            const progress = async value => {
+                phase = value;
+                const expected = started ? 'running' : 'reserved';
+                if (!current() || (await rpc('progress')).state !== expected || !current()) throw new Error('Changed plugin target');
+            };
+            const schedule = async (signal, run) => {
+                if (scheduled || !current() || signal.aborted) throw new Error('Changed plugin target');
+                scheduled = true;
+                await progress('queue');
+                return binding.scheduler.run(binding.account, { kind: 'charge', lane: 'model', channel: op, signal }, () => {
+                    if (!current()) throw new Error('Changed plugin target');
+                    return run();
+                });
+            };
+            const check = async () => {
+                if (!current() || !started || (await rpc('check')).state !== 'running' || !current()) throw new Error('Changed plugin target');
+            };
+            const begin = async () => {
+                if (started) return check();
+                if (startRequested || !current()) throw new Error('Changed plugin target');
+                startRequested = true;
+                if ((await rpc('start')).state !== 'running') throw new Error('Cannot start plugin task');
+                started = true;
+                if (!current()) throw new Error('Changed plugin target');
+            };
+            // User and assistant triggers can cover exactly the same paid batch.
+            const beginRange = async (start, end) => {
+                await begin();
+                const result = await rpc('range', [start, end]);
+                if (result.state !== 'running' || !current()) throw new Error('Summary range unavailable');
+            };
+            const finishRange = async () => {
+                if (!current() || (await rpc('rangeDone')).state !== 'running' || !current()) throw new Error('Summary range changed');
+            };
+            try {
+                if (!handler.enabled()) continue;
+                const claim = await rpc('claim');
+                if (claim.state === 'stale') {
+                    // An ordinary render can precede the save. Retry only the ungranted claim,
+                    // with a fresh version and the same input. Never replay a started operation.
+                    if (ordinary && queued.claimRetries < 3 && current()) {
+                        queued.ops.set(op, handler.key);
+                        revisit = 1000 * 2 ** queued.claimRetries++;
+                    } else {
+                        toastr.warning(`本页未启动 ${label(op)}。聊天与服务器记录不一致，请先保留本地编辑，再核对已保存的回复。`);
+                        if (ordinary) queued.ops.clear();
+                    }
+                    return;
+                }
+                if (claim.state === 'busy') {
+                    if (!valid() || effects.get(op) !== handler || !handler.enabled()) return;
+                    if (ordinary) queued.ops.set(op, handler.key);
+                    revisit = Math.max(1500, claim.retryAfter + 250);
+                    return;
+                }
+                if (claim.state === 'unknown') warn(op);
+                if (claim.state !== 'reserved') continue;
+                if (!current() || typeof claim.token !== 'string' || !claim.token) return;
+                token = claim.token;
+                const result = await handler.run({ index, last, current, begin, check, beginRange, finishRange, ordinary,
+                    version: getChatVersion(), schedule, progress, onSettled: fn => { settled = fn; },
+                    prepareStatus(data) {
+                        if (op !== 'anima.status' || !started || prepared || !current()) throw new Error('Status commit unavailable');
+                        prepared = true;
+                        const version = getChatVersion();
+                        const message = owner.status(data);
+                        return { message, canSave: () => !closed && epoch === pageEpoch && !pageSuspended && version === getChatVersion()
+                            && owner.matches() && allowed() && effects.get(op) === handler && handler.enabled() };
+                    },
+                    dispatchTicket() {
+                        if (op !== 'anima.status' || issued || !started || !phase || !current()) throw new Error('Status dispatch unavailable');
+                        issued = true;
+                        return { ...dest, ordinary, version: getChatVersion(), reply, token };
+                    } });
+                // A handler may catch a lost start ACK. Never turn that into
+                // skip/release or infer that the request was free.
+                const action = startRequested ? (started && result === true && current() ? 'done' : 'unknown') : result === 'pending' ? 'release' : 'skip';
+                closed = true;
+                const outcome = await rpc(action);
+                // A live listener may have re-enqueued this same operation while
+                // it was running. Only a confirmed commit consumes that trigger.
+                if (ordinary && action === 'done' && outcome.state === 'done') queued.ops.delete(op);
+                if (outcome.state === 'unknown' || (startRequested && outcome.state !== 'done')) warn(op);
+                if (action === 'release') toastr.info(`${label(op)} 暂未执行，请在插件空闲后重试。`);
+            } catch (error) {
+                closed = true;
+                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('effect', { op: label(op), action: 'interrupted', state: startRequested ? 'unknown' : 'not_started' });
+                console.warn('Background operation stopped');
+                // A configuration callback may itself have caused the failure.
+                // Never let a second exception leak its details or skip settlement.
+                if (phase) {
+                    try {
+                        if (effects.get(op) !== handler || !handler.enabled()) phase = 'disabled';
+                    } catch {
+                        phase = 'disabled';
+                    }
+                }
+                if (token && valid()) await rpc(startRequested ? 'unknown' : 'release').catch(() => {});
+                if (startRequested) warn(op);
+                else if (valid()) toastr.warning(`本页未启动 ${label(op)}，无法完成执行前检查。请检查连接和任务管理面板。`);
+                if (error?.message === 'Changed reply') return;
+            } finally {
+                closed = true;
+                settled?.();
+            }
+        }
+    } finally {
+        processing.delete(last);
+        if (chat.at(-1) === last && replyHash() !== reply) scheduleEffects();
+        else if (revisit && valid()) scheduleEffects(revisit);
+        else if (chat.at(-1) === last && ordinaryTriggers.get(last)?.ops.size && (ordinaryTriggers.get(last) !== queued || valid())) scheduleEffects();
+        if (!effectTimer) cachedReply = undefined;
+    }
+}
+
+export function backgroundPending() {
+    return Boolean(document.getElementById('background_generation_status'));
+}
+
+export function interruptedBackground(id, save = undefined) {
+    if (!current || current.id !== id || current.file !== target()?.file || current.avatar !== target()?.avatar) return;
+    const { avatar, file, count, date, integrity, promptHash } = current;
+    interrupted = { id, last: save?.message ?? chat.at(-1), avatar, file };
+    current = undefined;
+    stopWatching();
+    clock().schedule(watch, 250);
+    // Only the active generator can issue a recovery ticket. The caller keeps
+    // it on the originating load, independent of watcher restarts.
+    if (save) return { ...save, id, count, date, integrity, promptHash };
+}
+
+export function finishBackground(id) {
+    if (current?.id === id) current = undefined;
+    // Returning to a saved swipe can also restore unfinished operations.
+    if (chat.at(-1)?.extra?.background_id === id) scheduleEffects();
+}
+
+function target() {
+    const character = characters[this_chid];
+    if (selected_group || !character?.chat || !character.avatar) return;
+    return { avatar: character.avatar, file: character.chat };
+}
+
+async function request(meta, action = 'status', signal = undefined) {
+    const timeout = AbortSignal.timeout(15000);
+    const response = await fetch(endpoint, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        method: 'POST', headers: getRequestHeaders(), cache: 'no-store', keepalive: action !== 'status',
+        body: JSON.stringify({ avatar: meta.avatar, file: meta.file, id: meta.id, action }),
+    });
+    if (!response.ok) throw new Error(`Background generation: ${response.status}`);
+    const data = await response.json();
+    if (action === 'status') data.version = response.headers?.get('X-ST-Chat-Version');
+    return data;
+}
+
+// Capture before asynchronous prompt processing. Hash the original user
+// text, not the transformed prompt sent to a particular provider.
+export function captureBackgroundTurn(checkChat = undefined) {
+    const dest = target();
+    const last = chat.at(-1);
+    const count = chat.length;
+    const date = last?.send_date;
+    const text = last?.mes;
+    const integrity = chat_metadata.integrity;
+    if (!dest || !last?.is_user || !date || !integrity || typeof text !== 'string') return null;
+    const binding = scheduling;
+    const ticket = binding && (binding.preparing = Symbol());
+    const epoch = pageEpoch;
+    const sameLoad = captureChatSession('load');
+    const turn = binding && sha256(JSON.stringify(effectInput(chat, integrity)));
+    const ownsPrompt = () => epoch === pageEpoch && !pageSuspended && sameLoad() && target()?.avatar === dest.avatar && target()?.file === dest.file
+        && chat[count - 1] === last && last.is_user && last.mes === text && last.send_date === date
+        && (!binding || (binding === scheduling && binding.owns() && sha256(JSON.stringify(effectInput(chat.slice(0, count), integrity))) === turn));
+    // Progress saves advance the version while the stream is still owned by this tab.
+    // Share Generate's guard (including its one-shot attachment ACK). Direct
+    // scheduler callers get the same content and acknowledgement checks.
+    const confirmed = binding && captureChatSession('confirmed');
+    const ownsSession = binding && (checkChat ? () => !!checkChat(undefined, true) : captureChatSession('prompt'));
+    return { dest, count, date, text, integrity, ownsPrompt, binding, turn, ownsSession, confirmed, checkChat, ticket };
+}
+
+export function beginBackground(type, depth, jsonSchema, signal, turn = captureBackgroundTurn()) {
+    if (!turn || type !== 'normal' || depth || jsonSchema
+        || main_api === 'koboldhorde' || accountStorage.getItem('background_generation') === 'false') return;
+    const { dest, count, date, text, integrity, ownsPrompt } = turn;
+    const unchanged = () => ownsPrompt() && chat.length === count && chat_metadata.integrity === integrity;
+    if (signal.aborted || !unchanged() || hasChatSaveConflict()
+        || (turn.binding && (current || turn.ticket !== turn.binding.preparing || !turn.ownsSession() || !turn.confirmed()))) throw new Error('聊天已变化，请重新生成。');
+    if (turn.binding) turn.binding.preparing = undefined;
+    const prefix = turn.binding && localMessageKey(chat);
+    const meta = { ...dest, version: getChatVersion(), effects: configuredEffects(), id: uuidv4(), date, count, integrity, promptHash: sha256(JSON.stringify(text)),
+        name: characters[this_chid].name, api: getGeneratingApi(), model: getGeneratingModel() };
+    if (turn.binding) Object.assign(meta, { runtime: 1, turn: turn.turn });
+    current = { ...meta, signal };
+    const ownsJob = () => current?.id === meta.id && !signal.aborted;
+    const ownsInput = () => ownsPrompt() && (!turn.binding || (ownsJob() && localMessageKey(chat.slice(0, count)) === prefix));
+    const ownsTurn = () => ownsJob() && unchanged() && (!turn.binding || (turn.confirmed() && localMessageKey(chat) === prefix));
+    if (turn.binding && turn.checkChat) {
+        turn.checkChat.ownsRuntime = data => JSON.stringify({ ...data, version: meta.version }) === JSON.stringify(meta) && ownsTurn();
+    }
+    return { id: meta.id, headers: { 'X-ST-Background': encodeURIComponent(JSON.stringify(meta)) }, ownsPrompt: ownsInput,
+        detach: () => request(meta, 'detach'), ownsTurn };
+}
+
+export function cancelBackground(signal) {
+    if (!current || current.signal !== signal) return;
+    void request(current, 'cancel').catch(() => toastr.warning('无法确认后台任务已停止，请检查网络。'));
+    current = undefined;
+}
+
+function stopWatching() {
+    ++revision;
+    watchClock?.cancel();
+    polling?.abort();
+    polling = undefined;
+    document.getElementById('background_generation_status')?.remove();
+}
+
+function clock() {
+    return watchClock ??= subscribeBackgroundPolling({
+        pause: stopWatching,
+        resume: watch,
+        pageHide() {
+            pageEpoch++;
+            pageSuspended = true;
+            clearEffectTimer();
+            cachedReply = undefined;
+            if (current) void request(current, 'detach').catch(() => {});
+        },
+        pageShow() { pageSuspended = false; },
+    });
+}
+
+function watch() {
+    stopWatching();
+    if (!clock().active) return;
+    scheduleEffects();
+    const token = revision;
+    const dest = target();
+    if (!dest) return;
+    polling = new AbortController();
+    const start = chat.at(-1);
+    if (interrupted && interrupted.last === start && interrupted.avatar === dest.avatar && interrupted.file === dest.file) {
+        dest.id = interrupted.id;
+    } else {
+        interrupted = undefined;
+    }
+    const binding = scheduling;
+    const sameChat = () => token === revision && watchClock.active && target()?.avatar === dest.avatar && target()?.file === dest.file && binding === scheduling && (!binding || binding.owns());
+    const panel = document.createElement('div');
+    panel.id = 'background_generation_status';
+    panel.className = 'flex-container flexFlowColumn';
+    const label = document.createElement('span');
+    const button = document.createElement('button');
+    button.className = 'menu_button menu_button_icon';
+    button.type = 'button';
+    const preview = document.createElement('div');
+    preview.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:6em;overflow:auto';
+    panel.append(label, preview, button);
+    let failures = 0;
+    let idleJob;
+    let idleDelay = 15000;
+    let warnedInterruption;
+    let updating = false;
+    async function update(action, failure, id) {
+        if (updating || !sameChat() || !panel.isConnected || id !== dest.id) return;
+        updating = true;
+        watchClock.cancel();
+        // An earlier status read can finish even after abort. It must not
+        // reinstate the old job after cancellation (including a lost ACK).
+        polling.abort();
+        polling = new AbortController();
+        try {
+            await request(dest, action);
+            if (sameChat()) watch();
+        } catch {
+            if (sameChat()) {
+                toastr.warning(failure);
+                updating = false;
+                if (action === 'cancel') watchClock.schedule(poll, 1500);
+            }
+        }
+    }
+    async function poll() {
+        if (!sameChat() || updating) return;
+        const signal = polling.signal;
+        const ownsSession = captureChatSession();
+        const valid = () => !signal.aborted && sameChat() && ownsSession();
+        try {
+            const query = () => request(dest, 'status', signal);
+            const job = binding ? await binding.scheduler.run(binding.account, { kind: 'read', lane: 'interactive', priority: 2, signal }, query) : await query();
+            if (signal.aborted || !sameChat()) return;
+            if (!ownsSession()) {
+                if (getChatVersion()) watchClock.schedule(watch, 1500);
+                return;
+            }
+            failures = 0;
+            // Keep cross-device discovery alive, backing off only while the
+            // same idle result still matches the loaded chat version.
+            const idle = (job.state === 'none' || job.state === 'saved') && job.version && job.version === getChatVersion() && !isGenerating();
+            idleDelay = idle && idleJob?.state === job.state && idleJob.id === job.id && idleJob.version === job.version
+                ? Math.min(60000, idleDelay * 2) : 15000;
+            idleJob = idle ? job : undefined;
+            if (['none', 'cancelled', 'failed', 'saved', 'interrupted'].includes(job.state)) {
+                panel.remove();
+                if (job.state === 'failed' && dest.id) toastr.warning('后台任务未获得可保存的文本。');
+                if (job.state === 'interrupted' && warnedInterruption !== job.id) {
+                    warnedInterruption = job.id;
+                    toastr.warning('服务重启时后台任务已中断，未自动重发。请核对现有回复及用量后决定是否重新生成。');
+                }
+                if (job.state === 'saved' && isGenerating()) {
+                    watchClock.schedule(poll, 1500);
+                    return;
+                }
+                await syncRemoteChat(job.version, valid, job);
+                if (!sameChat()) return;
+                interrupted = undefined;
+                delete dest.id;
+                watchClock.schedule(poll, idleDelay);
+                return;
+            }
+            dest.id = job.id;
+            if (isGenerating() && current?.id === job.id) {
+                watchClock.schedule(poll, 4000);
+                return;
+            }
+            preview.textContent = job.preview || '';
+            if (!panel.isConnected) document.getElementById('send_form')?.before(panel);
+            preview.scrollTop = preview.scrollHeight;
+            if (job.state === 'conflict') {
+                label.textContent = '后台回复未写入。请在 30 分钟内复制保存，或在原聊天未变化时重试。';
+                button.disabled = false;
+                const content = document.createElement('textarea');
+                content.readOnly = true;
+                content.className = 'text_pole';
+                content.value = job.text;
+                const retry = document.createElement('button');
+                retry.type = 'button';
+                retry.className = button.className;
+                retry.textContent = '重试保存';
+                retry.onclick = () => update('retry', '重试失败', job.id);
+                panel.append(content, retry);
+                button.textContent = '丢弃后台副本';
+                button.onclick = () => update('dismiss', '操作失败', job.id);
+                return;
+            }
+            label.textContent = job.state === 'queued' ? '排队中，尚未发出请求…' : job.state === 'running' ? '正在后台生成，完成后自动加载…' : '正在保存回复…';
+            button.textContent = '停止后台生成';
+            button.disabled = !['queued', 'running'].includes(job.state);
+            button.onclick = () => update('cancel', '停止失败，请检查网络。', job.id);
+            watchClock.schedule(poll, 1500);
+        } catch {
+            idleJob = undefined;
+            if (!signal.aborted && sameChat()) watchClock.schedule(poll, ++failures > 5 ? 15000 : 4000);
+        }
+    }
+    void poll();
+}
+
+export function initBackgroundGeneration() {
+    if (initialized) return;
+    initialized = true;
+    const checkbox = document.getElementById('background_generation');
+    checkbox.checked = accountStorage.getItem('background_generation') !== 'false';
+    checkbox.addEventListener('change', () => accountStorage.setItem('background_generation', String(checkbox.checked)));
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        cachedReply = undefined;
+        watch();
+    });
+    eventSource.on(event_types.CHAT_LOADED, () => scheduleEffects());
+    window.addEventListener('online', watch);
+    watch();
+}

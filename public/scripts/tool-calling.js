@@ -1,6 +1,6 @@
 import { DOMPurify } from '../lib.js';
 
-import { addOneMessage, chat, event_types, eventSource, getGeneratingApi, getGeneratingModel, main_api, saveChatConditional, system_avatar, systemUserName } from '../script.js';
+import { addOneMessage, chat, event_types, eventSource, getGeneratingApi, getGeneratingModel, main_api, saveGenerationResult, system_avatar, systemUserName } from '../script.js';
 import { chat_completion_sources, custom_prompt_post_processing_types, getChatCompletionModel, model_list, oai_settings } from './openai.js';
 import { Popup } from './popup.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -11,6 +11,7 @@ import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
 import { isTrueBoolean } from './utils.js';
+import { validToolArguments } from './util/stream-completion.js';
 
 /**
  * @typedef {object} ToolInvocation
@@ -430,10 +431,10 @@ export class ToolManager {
         }
         if (Array.isArray(parsed?.choices)) {
             for (const choice of parsed.choices) {
-                const choiceIndex = (typeof choice.index === 'number') ? choice.index : null;
-                const choiceDelta = choice.delta;
+                const choiceIndex = choice.index === undefined && parsed.choices.length === 1 ? 0 : choice.index;
+                const choiceDelta = choice.delta ?? choice.message;
 
-                if (choiceIndex === null || !choiceDelta) {
+                if (choiceIndex !== 0 || !choiceDelta) {
                     continue;
                 }
 
@@ -534,6 +535,7 @@ export class ToolManager {
         if (Array.isArray(parsed?.candidates)) {
             for (let choiceIndex = 0; choiceIndex < parsed.candidates.length; choiceIndex++) {
                 const candidate = parsed.candidates[choiceIndex];
+                if (candidate.index !== undefined && candidate.index !== 0) continue;
                 if (Array.isArray(candidate?.content?.parts)) {
                     for (let partIndex = 0; partIndex < candidate.content.parts.length; partIndex++) {
                         const part = candidate.content.parts[partIndex];
@@ -736,9 +738,10 @@ export class ToolManager {
         // Parsed tool calls from non-streaming data
         if (Array.isArray(data?.choices)) {
             // Find a choice with 0-index
-            const choice = data.choices.find(choice => choice.index === 0);
+            const choice = data.choices.find(choice => choice?.index === 0)
+                ?? (data.choices[0]?.index === undefined ? data.choices[0] : undefined);
 
-            if (choice && typeof choice.message === 'object' && Array.isArray(choice.message.tool_calls)) {
+            if (choice?.message && Array.isArray(choice.message.tool_calls)) {
                 // Add OpenRouter signatures
                 if (Array.isArray(choice.message.reasoning_details)) {
                     for (const toolCall of choice.message.tool_calls) {
@@ -768,6 +771,16 @@ export class ToolManager {
         }
     }
 
+    // Inspect the entire batch before formatting or invoking the first tool.
+    // A malformed later call cannot be converted to an error for another turn.
+    static assertCompleteToolCalls(data) {
+        const calls = this.#getToolCallsFromData(data);
+        if (data?.[0]?.some?.(call => call?.[this.#INPUT_DELTA_KEY] !== undefined)
+            || calls?.some(call => !call?.function?.name?.trim?.() || !validToolArguments(call.function.arguments))) {
+            throw Object.assign(new Error('Incomplete generation stream tool arguments'), { generationUnknown: true });
+        }
+    }
+
     /**
      * Checks if the response data contains tool calls.
      * @param {object} data Response data
@@ -783,7 +796,7 @@ export class ToolManager {
      * @param {any} data Reply data
      * @returns {Promise<ToolInvocationResult>} Successful tool invocations
      */
-    static async invokeFunctionTools(data, { reasoningText = null } = {}) {
+    static async invokeFunctionTools(data, { reasoningText = null, assertTarget = undefined } = {}) {
         /** @type {ToolInvocationResult} */
         const result = {
             invocations: [],
@@ -796,6 +809,7 @@ export class ToolManager {
             return result;
         }
 
+        ToolManager.assertCompleteToolCalls(data);
         for (const toolCall of toolCalls) {
             if (!toolCall || !toolCall.function || typeof toolCall.function !== 'object') {
                 continue;
@@ -808,9 +822,11 @@ export class ToolManager {
             const displayName = ToolManager.getDisplayName(name);
             const isStealth = ToolManager.isStealthTool(name);
             const message = await ToolManager.formatToolCallMessage(name, parameters);
+            assertTarget?.();
             const toast = message && toastr.info(message, 'Tool Calling', { timeOut: 0 });
             const toolResult = await ToolManager.invokeFunctionTool(name, parameters);
             toastr.clear(toast);
+            assertTarget?.();
             console.log('[ToolManager] Function tool result:', result);
 
             // Handle tool errors — still create an invocation so the LLM sees the failure
@@ -896,7 +912,7 @@ export class ToolManager {
      * Saves function tool invocations to the last user chat message extra metadata.
      * @param {ToolInvocation[]} invocations Successful tool invocations
      */
-    static async saveFunctionToolInvocations(invocations) {
+    static async saveFunctionToolInvocations(invocations, assertTarget = undefined, backgroundId = undefined) {
         if (!Array.isArray(invocations) || invocations.length === 0) {
             return;
         }
@@ -909,15 +925,18 @@ export class ToolManager {
             extra: {
                 isSmallSys: true,
                 tool_invocations: invocations,
+                ...(backgroundId && { background_tool_id: backgroundId }),
                 api: getGeneratingApi(),
                 model: getGeneratingModel(),
             },
         };
         chat.push(message);
         await eventSource.emit(event_types.TOOL_CALLS_PERFORMED, invocations);
+        assertTarget?.();
         addOneMessage(message);
         await eventSource.emit(event_types.TOOL_CALLS_RENDERED, invocations);
-        await saveChatConditional();
+        assertTarget?.();
+        await saveGenerationResult(message);
     }
 
     /**

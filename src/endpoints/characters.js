@@ -22,6 +22,7 @@ import { invalidateThumbnail } from './thumbnails.js';
 import { importRisuSprites } from './sprites.js';
 import { getUserDirectories } from '../users.js';
 import { getChatInfo } from './chats.js';
+import { chatFileVersion } from '../background-generation.js';
 import { ByafParser } from '../byaf.js';
 import { CharXParser, persistCharXAssets } from '../charx.js';
 import cacheBuster from '../middleware/cacheBuster.js';
@@ -170,15 +171,8 @@ export const diskCache = new DiskCache();
  * @returns {string} - Cache key
  */
 function getCacheKey(inputFile, knownStat = null) {
-    if (knownStat) {
-        return `${inputFile}-${knownStat.mtimeMs}`;
-    }
-    if (fs.existsSync(inputFile)) {
-        const stat = fs.statSync(inputFile);
-        return `${inputFile}-${stat.mtimeMs}`;
-    }
-
-    return inputFile;
+    const stat = knownStat ?? fs.statSync(inputFile, { throwIfNoEntry: false });
+    return stat ? `${inputFile}-${stat.ino}-${stat.ctimeMs}-${stat.mtimeMs}-${stat.size}` : inputFile;
 }
 
 /**
@@ -443,7 +437,7 @@ const processCharacter = async (item, directories, { shallow }) => {
         // cheap stats on each request.
         if (shallow) {
             const cached = shallowCharacterCache.get(imgFile);
-            if (cached && cached.mtimeMs === imgStat.mtimeMs && cached.size === imgStat.size) {
+            if (cached && cached.version === getCacheKey(imgFile, imgStat)) {
                 return { ...cached.shallow, chat_size: chatSize, date_last_chat: dateLastChat };
             }
         }
@@ -464,7 +458,7 @@ const processCharacter = async (item, directories, { shallow }) => {
         if (shallow) {
             const shallowCharacter = toShallow(character);
             const bytes = Buffer.byteLength(JSON.stringify(shallowCharacter));
-            shallowCharacterCache.set(imgFile, { mtimeMs: imgStat.mtimeMs, size: imgStat.size, shallow: shallowCharacter }, bytes);
+            shallowCharacterCache.set(imgFile, { version: getCacheKey(imgFile, imgStat), shallow: shallowCharacter }, bytes);
             return shallowCharacter;
         }
 
@@ -861,9 +855,12 @@ async function importFromByaf(uploadPath, { request }, preservedFileName) {
          * @param {Partial<ByafScenario>} scenario
         */
         const createChatAsCurrentPersona = (scenario) => {
-            const chatName = sanitize(`${scenario.title || card.name} - ${humanizedDateTime()} imported.jsonl`, { replacement: sanitizeSafeCharacterReplacements });
-            const filePath = path.join(request.user.directories.chats, path.basename(fileName), chatName);
-            const dir = path.dirname(filePath);
+            const base = sanitize(`${scenario.title || card.name} - ${humanizedDateTime()} imported`, { replacement: sanitizeSafeCharacterReplacements });
+            const dir = path.join(request.user.directories.chats, path.basename(fileName));
+            const unique = getUniqueName(base, name => fs.existsSync(path.join(dir, `${name}.jsonl`)), { startIndex: 0 });
+            if (!unique) throw new Error('Could not allocate a BYAF chat filename');
+            const chatName = `${unique}.jsonl`;
+            const filePath = path.join(dir, chatName);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
             writeFileAtomicSync(filePath, ByafParser.getChatFromScenario(scenario, request.body.user_name, card.name, byafData.chatBackgrounds), 'utf8');
             console.log(`Created ${chatName} chat from BYAF import`);
@@ -1503,12 +1500,23 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
         return response.sendStatus(403);
     }
 
+    const chatDir = path.join(request.user.directories.chats, safeDirName);
+    if (request.body.delete_chats == true) {
+        // Compare the complete set before deleting either the avatar or its
+        // chats. A new file since the listing is a conflict too.
+        const expected = new Set(Array.isArray(request.body.chat_versions) ? request.body.chat_versions : []);
+        const files = fs.existsSync(chatDir) ? fs.readdirSync(chatDir, { withFileTypes: true })
+            .filter(entry => entry.isFile() && path.extname(entry.name) === '.jsonl') : [];
+        if (expected.size !== files.length || files.some(entry => !expected.has(chatFileVersion(path.join(chatDir, entry.name))))) {
+            return response.status(409).send({ error: 'version_conflict' });
+        }
+    }
     fs.unlinkSync(avatarPath);
     invalidateThumbnail(request.user.directories, 'avatar', request.body.avatar_url);
 
     if (request.body.delete_chats == true) {
         try {
-            await fs.promises.rm(path.join(request.user.directories.chats, safeDirName), { recursive: true, force: true });
+            fs.rmSync(chatDir, { recursive: true, force: true });
         } catch (err) {
             console.error(err);
             return response.sendStatus(500);
@@ -1597,7 +1605,7 @@ router.post('/chats', validateAvatarUrlMiddleware, async function (request, resp
         const jsonFilesPromise = jsonFiles.map((file) => {
             const withMetadata = !!request.body.metadata;
             const pathToFile = path.join(request.user.directories.chats, characterDirectory, file);
-            return getChatInfo(pathToFile, {}, withMetadata);
+            return getChatInfo(pathToFile, { version: chatFileVersion(pathToFile) }, withMetadata);
         });
 
         const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);

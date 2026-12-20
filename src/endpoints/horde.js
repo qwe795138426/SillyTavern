@@ -1,4 +1,6 @@
 import fetch from 'node-fetch';
+import { beginHordePoll, checkGeneration } from '../background-generation.js';
+import { hordeSubmitted } from '../background-jobs.js';
 import express from 'express';
 import { AIHorde, ModelGenerationInputStableSamplers, ModelInterrogationFormTypes, HordeAsyncRequestStates } from '@zeldafan0225/ai_horde';
 import { getVersion, delay, Cache } from '../util.js';
@@ -161,34 +163,47 @@ router.post('/cancel-task', async (request, response) => {
     }
 });
 
+const validTask = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
+
 router.post('/task-status', async (request, response) => {
     try {
         const taskId = request.body.taskId;
+        if (!validTask(taskId)) return response.sendStatus(400);
         const agent = await getClientAgent();
+        const issueReceipt = request.body.turn && beginHordePoll(request.user, request.body.turn, taskId);
+        if (request.body.turn && !issueReceipt) return response.sendStatus(409);
         const fetchResult = await fetch(`https://aihorde.net/api/v2/generate/text/status/${taskId}`, {
-            headers: {
-                'Client-Agent': agent,
-            },
+            redirect: 'error',
+            signal: AbortSignal.timeout(30000),
+            headers: { 'Client-Agent': agent },
         });
-
+        if (!fetchResult.ok) return response.sendStatus(502);
         const data = await fetchResult.json();
-        console.info(`Horde task ${taskId} status:`, data);
+        const result = Array.isArray(data?.generations) && data.generations[0];
+        if (data?.error || data?.message || typeof data?.done !== 'boolean' || data.faulted || data.is_possible === false
+            || (data.done && (result?.error || typeof result?.text !== 'string' || !result.text.trim()))) {
+            return response.sendStatus(502);
+        }
+        if (data.done && issueReceipt) {
+            const receipt = issueReceipt();
+            if (!receipt) return response.sendStatus(409);
+            response.set('X-ST-Horde-Result', receipt);
+        }
         return response.send(data);
-    } catch (error) {
-        console.error(error);
-        response.sendStatus(500);
+    } catch {
+        response.sendStatus(502);
     }
 });
 
-router.post('/generate-text', async (request, response) => {
-    const apiKey = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
-    const url = 'https://aihorde.net/api/v2/generate/text/async';
-    const agent = await getClientAgent();
-
-    console.debug(request.body);
+router.post('/generate-text', checkGeneration, async (request, response) => {
+    const job = response.locals.hordeJob;
     try {
-        const result = await fetch(url, {
+        const apiKey = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
+        const agent = await getClientAgent();
+        const result = await fetch('https://aihorde.net/api/v2/generate/text/async', {
             method: 'POST',
+            signal: AbortSignal.timeout(30000),
+            redirect: 'error',
             body: JSON.stringify(request.body),
             headers: {
                 'Content-Type': 'application/json',
@@ -197,17 +212,13 @@ router.post('/generate-text', async (request, response) => {
             },
         });
 
-        if (!result.ok) {
-            const message = await result.text();
-            console.error('Horde returned an error:', message);
-            return response.send({ error: { message } });
-        }
-
-        const data = await result.json();
+        const data = result.ok && await result.json();
+        if (data?.error || !validTask(data?.id)) throw new Error('Invalid Horde submission');
+        hordeSubmitted(job, data.id);
         return response.send(data);
-    } catch (error) {
-        console.error(error);
-        return response.send({ error: true });
+    } catch {
+        try { hordeSubmitted(job); } catch { /* The durable sent barrier still blocks dispatch. */ }
+        return response.status(502).json({ error: { code: 'generation_unconfirmed' } });
     }
 });
 

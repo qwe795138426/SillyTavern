@@ -20,6 +20,7 @@ import {
     getMediaDisplay,
     getMediaIndex,
     getRequestHeaders,
+    fetchGeneration,
     is_send_press,
     main_api,
     name1,
@@ -80,6 +81,7 @@ import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
+import { TEXT_COMPLETION_MODELS } from './util/text-completion-models.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
 import { syncNanoGptProvidersForModel, syncOpenRouterProvidersForModel, updateNanoGptProvidersWarning, updateOpenRouterProvidersWarning } from './textgen-models.js';
 
@@ -142,34 +144,6 @@ const claude_max_temp = 1.0;
 const mistral_max_temp = 1.5;
 const openrouter_website_model = 'OR_Website';
 const openai_max_stop_strings = 4;
-
-const textCompletionModels = [
-    'gpt-3.5-turbo-instruct',
-    'gpt-3.5-turbo-instruct-0914',
-    'text-davinci-003',
-    'text-davinci-002',
-    'text-davinci-001',
-    'text-curie-001',
-    'text-babbage-001',
-    'text-ada-001',
-    'code-davinci-002',
-    'code-davinci-001',
-    'code-cushman-002',
-    'code-cushman-001',
-    'text-davinci-edit-001',
-    'code-davinci-edit-001',
-    'text-embedding-ada-002',
-    'text-similarity-davinci-001',
-    'text-similarity-curie-001',
-    'text-similarity-babbage-001',
-    'text-similarity-ada-001',
-    'text-search-davinci-doc-001',
-    'text-search-curie-doc-001',
-    'text-search-babbage-doc-001',
-    'text-search-ada-doc-001',
-    'code-search-babbage-code-001',
-    'code-search-ada-code-001',
-];
 
 let biasCache = undefined;
 export let model_list = [];
@@ -3135,7 +3109,7 @@ export async function createGenerationParameters(settings, model, type, messages
  * @returns {Promise<unknown>}
  * @throws {Error}
  */
-async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } = {}) {
+async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, background = {}, assertTarget } = {}) {
     // Provide default abort signal
     if (!signal) {
         signal = new AbortController().signal;
@@ -3146,16 +3120,25 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
 
     const generate_url = '/api/backends/chat-completions/generate';
-    const response = await fetch(generate_url, {
+    const response = await fetchGeneration(generate_url, {
+        assertTarget,
         method: 'POST',
         body: JSON.stringify(generate_data),
-        headers: getRequestHeaders(),
+        headers: { ...getRequestHeaders(), ...background },
         signal: signal,
     });
 
     if (!response.ok) {
         const rawError = await response.text();
         const vertexStatus = response.headers.get('x-sillytavern-vertex-status');
+        if (vertexStatus === '429' || (generate_data.chat_completion_source === 'vertexai' && response.status === 429)) {
+            const retry = response.headers.get('retry-after');
+            const delay = /^\d+$/.test(retry) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000);
+            const hint = Number.isSafeInteger(delay) && delay > 0 ? '建议至少等待 ' + delay + ' 秒。' : '请稍后再试或检查项目配额。';
+            const message = 'Vertex AI 限流或配额不足（429）。' + hint + '已停止本次生成，未自动重发。';
+            toastr.warning(message, 'Vertex AI');
+            throw new Error(message);
+        }
         if (vertexStatus && /^\d{3}$/.test(vertexStatus)) {
             let data;
             try { data = JSON.parse(rawError); } catch { /* The upstream may return a non-JSON error body. */ }
@@ -3173,12 +3156,14 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
             const swipes = [];
             const toolCalls = [];
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            for await (const rawData of readEventSource(response.body)) {
+            for await (const rawData of readEventSource(response.body, generate_data.chat_completion_source)) {
                 tryParseStreamingError(response, rawData);
                 const parsed = JSON.parse(rawData);
 
-                if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
-                    const swipeIndex = parsed.choices[0].index - 1;
+                const index = parsed?.choices?.[0]?.index ?? parsed?.candidates?.[0]?.index;
+                if (index !== undefined && index !== 0) {
+                    if (!canMultiSwipe || !Number.isSafeInteger(index) || index < 1) continue;
+                    const swipeIndex = index - 1;
                     // FIXME: state.reasoning should be an array to support multi-swipe
                     swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { overrideShowThoughts: false });
                 } else {
@@ -3336,7 +3321,7 @@ function parseChatCompletionLogprobs(data) {
             }
             // OpenAI Text Completion API is treated as a chat completion source
             // by SillyTavern, hence its presence in this function.
-            return textCompletionModels.includes(getChatCompletionModel())
+            return TEXT_COMPLETION_MODELS.includes(getChatCompletionModel())
                 ? parseOpenAITextLogprobs(data.choices[0]?.logprobs)
                 : parseOpenAIChatLogprobs(data.choices[0]?.logprobs);
         default:
@@ -4542,7 +4527,8 @@ async function getStatusOpen() {
     }
 
     try {
-        const response = await fetch('/api/backends/chat-completions/status', {
+        const requestStatus = oai_settings.chat_completion_source === chat_completion_sources.AZURE_OPENAI ? fetchGeneration : fetch;
+        const response = await requestStatus('/api/backends/chat-completions/status', {
             method: 'POST',
             headers: getRequestHeaders(),
             body: JSON.stringify(data),

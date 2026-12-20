@@ -162,19 +162,17 @@ router.post('/import', (request, response) => {
 
     const filename = `${path.parse(sanitize(request.file.originalname)).name}.json`;
 
-    let fileContents = null;
-
-    if (request.body.convertedData) {
-        fileContents = request.body.convertedData;
-    } else {
-        const pathToUpload = path.join(request.file.destination, request.file.filename);
-        fileContents = fs.readFileSync(pathToUpload, 'utf8');
-        fs.unlinkSync(pathToUpload);
+    const pathToUpload = path.join(request.file.destination, request.file.filename);
+    let fileContents;
+    try {
+        fileContents = request.body.convertedData || fs.readFileSync(pathToUpload, 'utf8');
+    } finally {
+        fs.rmSync(pathToUpload, { force: true });
     }
 
     try {
         const worldContent = JSON.parse(fileContents);
-        if (!('entries' in worldContent)) {
+        if (!worldContent?.entries || typeof worldContent.entries !== 'object') {
             throw new Error('File must contain a world info entries list');
         }
     } catch (err) {
@@ -201,11 +199,7 @@ router.post('/edit', (request, response) => {
         return response.status(400).send('World file must have a name');
     }
 
-    try {
-        if (!('entries' in request.body.data)) {
-            throw new Error('World info must contain an entries list');
-        }
-    } catch (err) {
+    if (!request.body.data?.entries || typeof request.body.data.entries !== 'object') {
         return response.status(400).send('Is not a valid world info file');
     }
 

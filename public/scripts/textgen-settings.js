@@ -3,6 +3,7 @@ import {
     eventSource,
     event_types,
     getRequestHeaders,
+    fetchGeneration,
     getStoppingStrings,
     main_api,
     max_context,
@@ -1286,12 +1287,14 @@ function setSettingByName(setting, value, trigger) {
  * @returns {Promise<(function(): AsyncGenerator<{swipes: [], text: string, toolCalls: [], logprobs: {token: string, topLogprobs: Candidate[]}|null}, void, *>)|*>}
  * @throws {Error} - If the response status is not OK, or from within the generator
  */
-export async function generateTextGenWithStreaming(generate_data, signal) {
+export async function generateTextGenWithStreaming(generate_data, signal, background = {}, assertTarget = undefined) {
     generate_data.stream = true;
 
-    const response = await fetch('/api/backends/text-completions/generate', {
+    const response = await fetchGeneration('/api/backends/text-completions/generate', {
+        assertTarget,
         headers: {
             ...getRequestHeaders(),
+            ...background,
         },
         body: JSON.stringify(generate_data),
         method: 'POST',
@@ -1310,7 +1313,7 @@ export async function generateTextGenWithStreaming(generate_data, signal) {
         const swipes = [];
         const toolCalls = [];
         const state = { reasoning: '' };
-        for await (const rawData of readEventSource(response.body)) {
+        for await (const rawData of readEventSource(response.body, generate_data.api_type)) {
             tryParseStreamingError(response, rawData);
             const data = JSON.parse(rawData);
 

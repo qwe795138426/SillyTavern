@@ -25,6 +25,7 @@ import { debounce_timeout } from './constants.js';
 
 import {
     chat,
+    ChatSaveDeadline,
     sendSystemMessage,
     printMessages,
     substituteParams,
@@ -35,6 +36,7 @@ import {
     Generate,
     select_rm_info,
     setCharacterId,
+    this_chid,
     setCharacterName,
     setEditedMessageId,
     is_send_press,
@@ -52,6 +54,8 @@ import {
     updateChatMetadata,
     getThumbnailUrl,
     getRequestHeaders,
+    pingServer,
+    hasUnconfirmedGeneration,
     setMenuType,
     menu_type,
     select_selected_character,
@@ -59,7 +63,6 @@ import {
     displayPastChats,
     sendMessageAsUser,
     getBiasStrings,
-    saveChatConditional,
     deactivateSendButtons,
     activateSendButtons,
     eventSource,
@@ -143,6 +146,8 @@ let groupChatQueueOrder = new Map();
 
 function setAutoModeWorker() {
     clearInterval(autoModeWorker);
+    autoModeWorker = null;
+    if (!is_group_automode_enabled) return;
     const autoModeDelay = groups.find(x => x.id === selected_group)?.auto_mode_delay ?? DEFAULT_AUTO_MODE_DELAY;
     autoModeWorker = setInterval(groupChatAutoModeWorker, autoModeDelay * 1000);
 }
@@ -164,7 +169,22 @@ async function _save(group, reload = true) {
 }
 
 // Group chats
+export function captureGroupSession() {
+    const groupId = selected_group;
+    const chatId = getCurrentChatId();
+    const generation = groupChatLoadGeneration;
+    return () => generation === groupChatLoadGeneration && selected_group === groupId && getCurrentChatId() === chatId;
+}
+
 async function regenerateGroup() {
+    const ownsGroup = captureGroupSession();
+    const blocked = () => {
+        if (!hasUnconfirmedGeneration() && !is_group_generating) return false;
+        stopAutoModeGeneration();
+        toastr.warning('群聊生成或保存尚未确认，请保留草稿并核对原消息和用量。');
+        return true;
+    };
+    if (blocked() || !await pingServer(true) || !ownsGroup() || blocked()) return;
     let generationId = getLastMessageGenerationId();
 
     while (chat.length > 0) {
@@ -180,11 +200,12 @@ async function regenerateGroup() {
         }
 
         await deleteLastMessage();
+        if (!ownsGroup() || blocked()) return;
     }
 
     const abortController = new AbortController();
     setExternalAbortController(abortController);
-    return generateGroupWrapper(false, 'normal', { signal: abortController.signal });
+    return generateGroupWrapper(false, 'normal', { signal: abortController.signal, groupInput: '', automatic_trigger: true });
 }
 
 /**
@@ -206,6 +227,14 @@ async function loadGroupChat(chatId) {
 }
 
 let groupChatLoadGeneration = 0;
+let groupSaveSession;
+
+// Manual saves and plugin saves must see the same outstanding write. Starting
+// a reload invalidates the old owner, but isn't proof the new read succeeded.
+export function getGroupSaveSession() {
+    if (!groupSaveSession?.owns()) groupSaveSession = { owns: captureGroupSession(), loading: true };
+    return groupSaveSession;
+}
 
 /**
  * Validates a group by checking if all members exist and removing duplicates.
@@ -257,6 +286,7 @@ export async function getGroupChat(groupId, reload = false) {
     }
 
     const generation = ++groupChatLoadGeneration;
+    const session = getGroupSaveSession();
     const chat_id = group.chat_id;
     const isCurrent = () => generation === groupChatLoadGeneration && selected_group === groupId && getCurrentChatId() === chat_id;
     await validateGroup(group);
@@ -314,8 +344,12 @@ export async function getGroupChat(groupId, reload = false) {
             await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
             if (!isCurrent()) return;
         }
+        // The first on-disk header must carry the same integrity token as
+        // the loaded group, otherwise the first send bypasses conflict checks.
+        updateChatMetadata(metadata, true);
+        session.loading = false;
         await saveGroupChat(groupId, false);
-    } else if (Array.isArray(data) && data.length) {
+    } else {
         chat.splice(0, chat.length, ...data);
         chat.forEach(ensureMessageMediaIsArray);
         chatElement.find('.mes').remove();
@@ -324,6 +358,7 @@ export async function getGroupChat(groupId, reload = false) {
 
     if (!isCurrent()) return;
     updateChatMetadata(metadata, true);
+    session.loading = false;
 
     if (reload) {
         select_group_chats(groupId, true);
@@ -632,15 +667,41 @@ function resetSelectedGroup() {
  * @param {string} groupId Group ID
  * @param {boolean} shouldSaveGroup Whether to save the group after saving the chat
  * @param {boolean} force Force the saving on integrity error
- * @returns {Promise<void>} A promise that resolves when the group chat has been saved.
+ * @param {AbortSignal} [signal] Pre-generation save deadline. Never force an overwrite on this path.
+ * @param {object} [deadline] Bounded conditional save observer, independent of the write lock.
+ * @returns {Promise<void|false>} False if persistence was not confirmed.
  */
-async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
+async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = undefined, deadline = undefined) {
+    const session = getGroupSaveSession();
+    if (session.loading || session.saveUnknown || session.pending || (deadline && deadline.session !== session)) return false;
+    const owner = deadline ?? new ChatSaveDeadline(session);
+    const write = async () => {
+        let release;
+        session.pending = new Promise(resolve => { release = resolve; });
+        try {
+            return await writeGroupChat(groupId, shouldSaveGroup, force, signal, owner, !deadline && !signal);
+        } catch (error) {
+            if (!owner.started) throw error;
+            console.error('Error saving group chat', error);
+            return owner.fail('save_result_unknown');
+        } finally {
+            session.pending = undefined;
+            release();
+        }
+    };
+    return deadline ? write() : owner.observe(write, false);
+}
+
+async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline, manual) {
     const group = groups.find(x => x.id == groupId);
     if (!group) {
         console.warn('Group not found', groupId);
-        return;
+        return false;
     }
     const chatId = group.chat_id;
+    const generation = groupChatLoadGeneration;
+    const stillCurrent = () => generation === groupChatLoadGeneration && selected_group === groupId
+        && groups.find(x => x.id == groupId)?.chat_id === chatId;
     group.date_last_chat = Date.now();
     /** @type {ChatHeader} */
     const chatHeader = {
@@ -648,22 +709,27 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
         user_name: 'unused',
         character_name: 'unused',
     };
-    const saveGroupChatRequest = await compressRequest({
+    const compression = compressRequest({
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({ id: chatId, chat: [chatHeader, ...chat], force: force }),
     });
-    const response = await fetch('/api/chats/group/save', saveGroupChatRequest);
-
+    const saveGroupChatRequest = await Promise.race([deadline.timeout, compression]);
+    if (!stillCurrent() || deadline.failure) return false;
+    const transport = AbortSignal.timeout(45000);
+    deadline.started = true;
+    const response = await fetch('/api/chats/group/save', { ...saveGroupChatRequest, signal: signal ? AbortSignal.any([signal, transport]) : transport });
     if (!response.ok) {
+        if (!deadline.rejected(response.status) || !manual || deadline.failure) return false;
         const errorData = await response.json();
-        const isIntegrityError = errorData?.error === 'integrity' && !force;
+        const isIntegrityError = response.status === 400 && errorData?.error === 'integrity' && !force;
         if (!isIntegrityError) {
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group Chat could not be saved`);
             console.error('Group chat could not be saved', response);
-            return;
+            return false;
         }
 
+        if (!stillCurrent() || deadline.failure) return false;
         const popupResult = await Popup.show.input(
             t`ERROR: Chat integrity check failed while saving the file.`,
             t`<p>After you click OK, the page will be reloaded to prevent data corruption.</p>
@@ -672,20 +738,28 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
             { okButton: 'OK', cancelButton: false },
         );
 
+        if (!stillCurrent() || deadline.failure) return false;
         const forceSaveConfirmed = popupResult === 'OVERWRITE';
 
         if (!forceSaveConfirmed) {
             console.warn('Chat integrity check failed, and user did not confirm the overwrite. Reloading the page.');
             window.location.reload();
-            return;
+            return false;
         }
 
-        await saveGroupChat(groupId, shouldSaveGroup, true);
+        return writeGroupChat(groupId, shouldSaveGroup, true, signal, deadline, manual);
     }
 
+    const data = await response.json();
+    if (data?.ok !== true || data.error) return deadline.fail('save_result_unknown');
+    if (!stillCurrent()) return false;
+    deadline.started = false;
+    deadline.session.saveUnknown = false;
+    if (deadline.failure) return false;
     if (shouldSaveGroup) {
         await editGroup(groupId, false, false);
     }
+    if (!stillCurrent()) return false;
 }
 
 /**
@@ -958,6 +1032,7 @@ function getGroupChatNames(groupId) {
  */
 async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
     function throwIfAborted() {
+        if (!ownsGroup()) throw new Error('Group chat changed during generation');
         if (params.signal instanceof AbortSignal && params.signal.aborted) {
             throw new Error('AbortSignal was fired. Group generation stopped');
         }
@@ -973,6 +1048,12 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
         return Promise.resolve();
     }
 
+    // Auto mode and extensions can call this entry without Generate's ping.
+    const targetGroup = selected_group;
+    const userInput = byAutoMode ? '' : params.groupInput ?? String($('#send_textarea').val());
+    const ownsGroup = captureGroupSession();
+    if (!await pingServer(true) || !ownsGroup() || is_group_generating) return;
+
     // Auto-navigate back to group menu
     if (menu_type !== 'group_edit') {
         select_group_chats(selected_group, false);
@@ -981,6 +1062,7 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
 
     /** @type {any} Caution: JS war crimes ahead */
     let textResult = '';
+    if (is_group_generating || !ownsGroup() || params.signal?.aborted) return;
     const group = groups.find((x) => x.id === selected_group);
 
     if (!group || !Array.isArray(group.members) || !group.members.length) {
@@ -988,15 +1070,14 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
         return Promise.resolve();
     }
 
+    is_group_generating = true;
     try {
         await unshallowGroupMembers(selected_group);
 
         throwIfAborted();
         hideSwipeButtons();
-        is_group_generating = true;
         setCharacterName('');
         setCharacterId(undefined);
-        const userInput = String($('#send_textarea').val());
 
         // id of this specific batch for regeneration purposes
         group_generation_id = Date.now();
@@ -1044,14 +1125,12 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
             activatedMembers = shuffle(enabledMembers).slice(0, 1).map(x => characters.findIndex(y => y.avatar === x)).filter(x => x !== -1);
         }
 
-        if (activatedMembers.length === 0) {
-            //toastr.warning('All group members are disabled. Enable at least one to get a reply.');
-
+        if (activatedMembers.length === 0 && userInput && !byAutoMode) {
             // Send user message as is
             const bias = getBiasStrings(userInput, type);
             await sendMessageAsUser(userInput, bias.messageBias);
-            await saveChatConditional();
-            $('#send_textarea').val('')[0].dispatchEvent(new Event('input', { bubbles: true }));
+            throwIfAborted();
+            if ($('#send_textarea').val() === userInput) $('#send_textarea').val('')[0].dispatchEvent(new Event('input', { bubbles: true }));
         }
         groupChatQueueOrder = new Map();
 
@@ -1062,7 +1141,7 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
         }
         await eventSource.emit(event_types.GROUP_WRAPPER_STARTED, { selected_group, type });
         // now the real generation begins: cycle through every activated character
-        for (const chId of activatedMembers) {
+        for (const [memberIndex, chId] of activatedMembers.entries()) {
             throwIfAborted();
             deactivateSendButtons();
             setCharacterId(chId);
@@ -1070,16 +1149,22 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
             if (power_user.show_group_chat_queue) {
                 printGroupMembers();
             }
+            const avatar = characters[chId].avatar;
             await eventSource.emit(event_types.GROUP_MEMBER_DRAFTED, chId);
+            throwIfAborted();
+            if (String(this_chid) !== String(chId) || characters[chId]?.avatar !== avatar) throw new Error('Group member changed');
 
             // Wait for generation to finish
             const generateType = ['swipe', 'impersonate', 'quiet', 'continue'].includes(type) ? type : 'normal';
-            textResult = await Generate(generateType, { automatic_trigger: byAutoMode, ...(params || {}) });
+            textResult = await Generate(generateType, { ...params, groupInput: memberIndex ? '' : userInput,
+                automatic_trigger: byAutoMode || memberIndex > 0 || params.automatic_trigger });
+            throwIfAborted();
             let messageChunk = textResult?.messageChunk;
 
             if (messageChunk) {
                 while (shouldAutoContinue(messageChunk, type === 'impersonate')) {
-                    textResult = await Generate('continue', { automatic_trigger: byAutoMode, ...(params || {}) });
+                    textResult = await Generate('continue', { ...params, automatic_trigger: true, groupInput: '' });
+                    throwIfAborted();
                     messageChunk = textResult?.messageChunk;
                 }
             }
@@ -1088,18 +1173,29 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
                 groupChatQueueOrder.forEach((value, key, map) => map.set(key, value - 1));
             }
         }
+    } catch (error) {
+        // Stop before releasing the batch lock, including a manually started
+        // batch while auto mode is armed. Never advance on a rejected member.
+        const stopped = params.signal?.aborted;
+        stopAutoModeGeneration();
+        if (error?.name === 'UserMessageSaveError') {
+            toastr.warning('群聊消息保存未确认，已停止队列和自动模式。请重新打开聊天核对。', undefined, { preventDuplicates: true });
+        } else if (!stopped) {
+            toastr.warning('群聊队列和自动模式已停止。生成结果未知时，请核对聊天和费用，勿重复发送。', undefined, { timeOut: 0, closeButton: true, preventDuplicates: true });
+        }
+        throw error;
     } finally {
         is_group_generating = false;
         setSendButtonState(false);
-        setCharacterId(undefined);
-        if (power_user.show_group_chat_queue) {
-            groupChatQueueOrder = new Map();
-            printGroupMembers();
+        if (ownsGroup()) {
+            setCharacterId(undefined);
+            setCharacterName('');
         }
-        setCharacterName('');
+        groupChatQueueOrder.clear();
+        if (power_user.show_group_chat_queue && selected_group) printGroupMembers();
         activateSendButtons();
         showSwipeButtons();
-        await eventSource.emit(event_types.GROUP_WRAPPER_FINISHED, { selected_group, type });
+        await eventSource.emit(event_types.GROUP_WRAPPER_FINISHED, { selected_group: targetGroup, type });
     }
 
     return Promise.resolve(textResult);
@@ -1414,7 +1510,7 @@ async function groupChatAutoModeWorker() {
         return;
     }
 
-    if (!selected_group || is_send_press || is_group_generating) {
+    if (!selected_group || is_send_press || is_group_generating || document.getElementById('send_textarea')?.value) {
         return;
     }
 
@@ -1424,8 +1520,16 @@ async function groupChatAutoModeWorker() {
         return;
     }
 
-    groupAutoModeAbortController = new AbortController();
-    await generateGroupWrapper(true, 'auto', { signal: groupAutoModeAbortController.signal });
+    if (groupAutoModeAbortController) return;
+    const controller = groupAutoModeAbortController = new AbortController();
+    try {
+        await generateGroupWrapper(true, 'auto', { signal: controller.signal });
+    } catch {
+        // The interval has no caller to handle a rejection.
+        if (groupAutoModeAbortController === controller) stopAutoModeGeneration();
+    } finally {
+        if (groupAutoModeAbortController === controller) groupAutoModeAbortController = null;
+    }
 }
 
 /**
@@ -2331,6 +2435,7 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true } 
  * @returns {Promise<string[]>} List of imported file names
  */
 export async function importGroupChat(formData, { refresh = true } = {}) {
+    const groupId = selected_group;
     const fetchResult = await fetch('/api/chats/group/import', {
         method: 'POST',
         headers: getRequestHeaders({ omitContentType: true }),
@@ -2342,12 +2447,12 @@ export async function importGroupChat(formData, { refresh = true } = {}) {
         const data = await fetchResult.json();
         if (data.res) {
             const chatId = data.res;
-            const group = groups.find(x => x.id == selected_group);
+            const group = groups.find(x => x.id == groupId);
 
             if (group) {
                 group.chats.push(chatId);
-                await editGroup(selected_group, true, true);
-                if (refresh) {
+                await editGroup(group.id, true, selected_group === groupId);
+                if (refresh && selected_group === groupId) {
                     await displayPastChats();
                 }
             }
@@ -2412,6 +2517,7 @@ function onSendTextareaInput() {
     if (is_group_automode_enabled) {
         // Wait for current automode generation to finish
         is_group_automode_enabled = false;
+        setAutoModeWorker();
         $('#rm_group_automode').prop('checked', false);
     }
 }
@@ -2422,6 +2528,7 @@ function stopAutoModeGeneration() {
     }
 
     is_group_automode_enabled = false;
+    setAutoModeWorker();
     $('#rm_group_automode').prop('checked', false);
 }
 
@@ -2478,10 +2585,10 @@ jQuery(() => {
     $('#rm_group_members_filter').on('input', filterGroupMemberList);
     $('#rm_group_submit').on('click', createGroup);
     $('#rm_group_scenario').on('click', setCharacterSettingsOverrides);
+    eventSource.on(event_types.GENERATION_STOPPED, stopAutoModeGeneration);
     $('#rm_group_automode').on('input', function () {
-        const value = $(this).prop('checked');
-        is_group_automode_enabled = value;
-        eventSource.once(event_types.GENERATION_STOPPED, stopAutoModeGeneration);
+        is_group_automode_enabled = $(this).prop('checked');
+        setAutoModeWorker();
     });
     $('#rm_group_hidemutedsprites').on('input', function () {
         const value = $(this).prop('checked');

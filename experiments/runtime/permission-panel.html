@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>实验组件授权</title>
+<main>
+  <h1>实验组件授权</h1>
+  <p>传统同页插件属于受信任代码，权限清单仅作披露。这里的授权只约束独立宿主中的 WASM 组件。</p>
+  <form id="login">
+    <label>合成账号 <input id="account" required autocomplete="off"></label>
+    <label>测试密码 <input type="password" required id="password" autocomplete="off"></label>
+    <button id="signin">登录</button>
+  </form>
+  <section id="controls" hidden>
+    <h2 id="title"></h2>
+    <button id="install">审查安装 v1</button>
+    <button id="upgrade">审查升级 v2</button>
+    <button id="revoke">撤销授权</button>
+    <button id="disable">停用组件</button>
+    <p>撤销或停用立即阻止新请求和后续提交。已发出的请求可能计费，请核对回执。</p>
+    <fieldset id="review" hidden>
+      <legend id="description"></legend>
+      <div id="rights"></div>
+      <p id="cost"></p>
+      <button id="deny">拒绝，保留原版本</button>
+      <button id="allow">允许勾选的权限</button>
+    </fieldset>
+    <p id="state" role="status"></p>
+    <button id="chat" disabled>读取当前聊天</button>
+    <button id="model" disabled>调用模拟模型并写入私有存储</button>
+    <output id="result"></output>
+    <h3>本账号回执</h3>
+    <button id="refresh">刷新</button>
+    <pre id="receipts"></pre>
+  </section>
+  <p id="error" role="alert"></p>
+</main>
+<script type="module" src="/permission-panel.js"></script>
+</html>
