@@ -152,7 +152,7 @@ test('chat: a broken nonblank row is never silently dropped on normal load', asy
     const file = path.join(folder, 'bad.jsonl');
     const raw = jsonl + '\n{"mes":';
     fs.writeFileSync(file, raw);
-    await assert.rejects(getChatData(file), /line 3/i);
+    assert.throws(() => getChatData(file), /line 3/i);
     assert.equal(fs.readFileSync(file, 'utf8'), raw);
     fs.writeFileSync(file, '\uFEFF' + jsonl + '\n\n');
     assert.deepEqual(await getChatData(file), rows);

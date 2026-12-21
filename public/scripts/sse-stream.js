@@ -56,6 +56,22 @@ class EventSourceStream {
                     streamBuffer += chunk.slice(start);
                 }
             },
+            flush(controller) {
+                // Some proxies drop the final blank line. Keep malformed tails
+                // marked partial so generation cannot accept a truncated stream.
+                if (streamBuffer) processLine(streamBuffer, controller);
+                const data = eventData.slice(0, -1);
+                if (!eventData) return;
+                if (data !== '[DONE]') {
+                    try {
+                        JSON.parse(data);
+                    } catch {
+                        return;
+                    }
+                }
+                streamBuffer = '';
+                processLine('', controller);
+            },
         });
 
         decoder.readable.pipeThrough(sseStream);
@@ -138,10 +154,11 @@ async function* parseStreamData(json) {
             const isNotPrimary = json.candidates?.[0]?.index > 0;
             const hasToolCalls = json?.candidates?.[0]?.content?.parts?.some(p => p?.functionCall);
             const hasInlineData = json?.candidates?.[0]?.content?.parts?.some(p => p?.inlineData);
+            const hasEmptyTextSignature = json?.candidates?.[0]?.content?.parts?.some(p => p?.thoughtSignature && p?.text === '');
             if (isNotPrimary || json.candidates.length === 0) {
                 return null;
             }
-            if (hasToolCalls || hasInlineData) {
+            if (hasToolCalls || hasInlineData || hasEmptyTextSignature) {
                 yield { data: json, chunk: '' };
                 return;
             }

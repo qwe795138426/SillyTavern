@@ -69,6 +69,16 @@ async function fixture(t) {
     return { app, file, avatar, url, post, load, calls: () => calls };
 }
 
+test('a missing chat target fails before creating a directory or returning a new version', async t => {
+    const f = await fixture(t);
+    for (const body of [undefined, {}, { avatar_url: 'Other.png' }, { file_name: 'missing' }]) {
+        const response = await fetch(f.url + '/api/chats/get', { method: 'POST', headers, body: JSON.stringify(body) });
+        assert.equal(response.status, 400);
+        assert.equal(response.headers.get('X-ST-Chat-Version'), null);
+    }
+    assert.equal(fs.existsSync(path.resolve(f.file(), '../../Other')), false);
+});
+
 // Run the actual host functions in independent scopes, with DOM effects captured
 // and requests routed to the same temporary Express instance.
 const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
@@ -76,7 +86,7 @@ const groupSource = fs.readFileSync(new URL('../public/scripts/group-chats.js', 
 const groupCode = parse(groupSource, { ecmaVersion: 'latest', sourceType: 'module' }).body.map(n => n.declaration ?? n)
     .filter(n => ['captureGroupSession', 'loadGroupChat', 'getGroupChat', 'getGroupSaveSession', 'saveGroupChat', 'writeGroupChat'].includes(n.id?.name))
     .map(n => groupSource.slice(n.start, n.end)).join('\n');
-const names = ['fetchGeneration', 'captureDispatchChat', 'ensureSwipes', 'syncMesToSwipe', 'installChat', 'chatSnapshot', 'captureChatSession', 'syncRemoteChat', 'getChat', 'getChatVersion', 'hasChatSaveConflict', 'ChatSaveDeadline', 'writeChatSnapshot', 'writeConditionalChat', 'saveChat', 'saveChatConditional', 'reloadCurrentChatUnsafe', 'renameGroupOrCharacterChat'];
+const names = ['startChatLoad', 'watchChatLoads', 'startChatOpen', 'setChatLoading', 'fetchGeneration', 'captureDispatchChat', 'ensureSwipes', 'syncMesToSwipe', 'installChat', 'chatSnapshot', 'captureChatSession', 'syncRemoteChat', 'getChat', 'getChatVersion', 'hasChatSaveConflict', 'ChatSaveDeadline', 'writeChatSnapshot', 'writeConditionalChat', 'saveChat', 'saveChatConditional', 'reloadCurrentChatUnsafe', 'renameGroupOrCharacterChat'];
 const code = parse(source, { ecmaVersion: 'latest', sourceType: 'module' }).body.map(n => n.declaration ?? n)
     .filter(n => names.includes(n.id?.name)).map(n => source.slice(n.start, n.end)).join('\n');
 function tab(f, intercept = async (_url, result) => result, group = false) {
@@ -88,6 +98,7 @@ function tab(f, intercept = async (_url, result) => result, group = false) {
         sha256: text => createHash('sha256').update(text).digest('hex'), this_edit_mes_id: undefined, is_delete_mode: false,
         isGenerating: () => false, document: { querySelector: noop, getElementById: () => draft, querySelectorAll: () => [draft] },
         resetChatView: noop, refreshSwipeButtons: noop,
+        chatLoadCount: 0, chatOpenCount: 0, isChatLoading: false, areChatSavesPaused: false, chatLoadFailed: false, reloadAfterChatLoadError: error => { throw error; },
         loadedChat: undefined, chatLoadGeneration: 0, isChatSaving: false, selected_group: group ? 'g' : null, this_chid: 0, unconfirmedMessages: new WeakSet(),
         groupChatLoadGeneration: 0, groupSaveSession: undefined, groups: [{ id: 'g', chat_id: 'A', members: [] }], unknownTurns: new WeakSet(),
         validateGroup: noop, unshallowGroupMembers: noop, loadItemizedPrompts: noop, editGroup: noop, printMessages: noop,
@@ -95,7 +106,7 @@ function tab(f, intercept = async (_url, result) => result, group = false) {
         characters: [{ name: 'Bob', avatar: 'Bob.png', chat: 'A' }], chat: [], chat_metadata: {}, streamingProcessor: null,
         unshallowCharacter: noop, getChatResult: noop, getRequestHeaders: () => headers, ensureMessageMediaIsArray: noop,
         uuidv4: () => 'upgraded', t: String.raw, eventSource: { emit: noop }, event_types: {}, debounce_timeout: {},
-        delay: () => new Promise(noop), console: { error: error => errors.push(error) }, compressRequest: f.compress ?? (async x => x),
+        delay: () => new Promise(noop), console: { warn: noop, error: error => errors.push(error) }, compressRequest: f.compress ?? (async x => x),
         waitUntilCondition: noop, DEFAULT_SAVE_EDIT_TIMEOUT: 10, cancelDebouncedChatSave: noop, saveItemizedPrompts: noop, saveTokenCache: noop,
         getCurrentChatId: () => group ? scope.groups[0].chat_id : scope.characters[0].chat, equalsIgnoreCaseAndAccents: () => false,
         $: () => ({ val: noop }), createOrEditCharacter: noop, download: (...args) => downloads.push(args),
@@ -244,7 +255,7 @@ for (const group of [false, true]) test(`post-commit 500 quarantines ${group ? '
     // A different remote revision, or a failed group GET, isn't a receipt.
     if (group) {
         fs.writeFileSync(file, 'not-json');
-        await open();
+        await assert.rejects(open(), /Could not load group chat: HTTP 500/);
         assert.equal(c.requests.at(-1).status, 500);
         fs.writeFileSync(file, committed);
         await blocked();

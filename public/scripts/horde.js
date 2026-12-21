@@ -10,7 +10,7 @@ import {
     setOnlineStatus,
 } from '../script.js';
 import { SECRET_KEYS, writeSecret } from './secrets.js';
-import { delay } from './utils.js';
+import { delay, escapeHtml } from './utils.js';
 import { isMobile } from './RossAscends-mods.js';
 import { autoSelectInstructPreset } from './instruct-mode.js';
 import { t } from './i18n.js';
@@ -31,6 +31,8 @@ export let horde_settings = {
 
 const MAX_RETRIES = 480;
 const CHECK_INTERVAL = 2500;
+/** Status checks that may fail in a row before waiting for a reply ends. About a minute. */
+const MAX_FAILED_CHECKS = 24;
 const MIN_LENGTH = 16;
 
 /**
@@ -77,10 +79,12 @@ async function getTaskStatus(taskId, turn, signal) {
         headers: getRequestHeaders(),
         body: JSON.stringify({ taskId, turn }),
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(35000)]) : AbortSignal.timeout(35000),
+    }).catch(error => {
+        throw Object.assign(new Error('Horde status unavailable', { cause: error }), { retryStatus: true });
     });
 
     if (!response.ok) {
-        throw new Error(`Failed to get task status: ${response.statusText}`);
+        throw Object.assign(new Error(`Failed to get task status: ${response.statusText}`), { retryStatus: response.status >= 500 });
     }
 
     const data = await response.json();
@@ -155,7 +159,7 @@ function validateHordeModel() {
     let selectedModels = models.filter(m => horde_settings.models.includes(m.name));
 
     if (selectedModels.length === 0) {
-        toastr.warning('No Horde model selected or the selected models are no longer available. Please choose another model');
+        toastr.warning(t`No Horde model selected or the selected models are no longer available. Please choose another model`);
         throw new Error('No Horde model available');
     }
 
@@ -258,9 +262,20 @@ export async function generateHorde(prompt, params, signal, reportProgress, back
         const intent = JSON.parse(decodeURIComponent(headers['X-ST-Generation']));
         const turn = intent.mode === 'chat' ? { avatar: intent.avatar, file: intent.file, id: intent.id } : undefined;
         let firstPosition;
+        let failedChecks = 0;
         for (let poll = 0; poll < MAX_RETRIES; poll++) {
             signal?.throwIfAborted();
-            const status = await getTaskStatus(taskId, turn, signal);
+            let status;
+            try {
+                status = await getTaskStatus(taskId, turn, signal);
+                failedChecks = 0;
+            } catch (error) {
+                // Retry only the status read, never the submission or a lost result receipt.
+                if (!error.retryStatus || signal?.aborted || ++failedChecks >= MAX_FAILED_CHECKS) throw error;
+                console.warn('Horde status check failed, trying again', error);
+                await delay(CHECK_INTERVAL);
+                continue;
+            }
             if (status.done) {
                 if (reportProgress) setGenerationProgress(100);
                 const { text, worker_name, model } = status.generations[0];
@@ -329,14 +344,14 @@ async function showKudos() {
     });
 
     if (!response.ok) {
-        toastr.warning('Could not load user info from Horde. Please try again later.');
+        toastr.warning(t`Could not load user info from Horde. Please try again later.`);
         return;
     }
 
     const data = await response.json();
 
     if (data.anonymous) {
-        toastr.info('You are in anonymous mode. Set your personal Horde API key to see kudos.');
+        toastr.info(t`You are in anonymous mode. Set your personal Horde API key to see kudos.`);
         return;
     }
 
@@ -372,20 +387,18 @@ function getHordeModelTemplate(option) {
         return option.text;
     }
 
-    const strip = html => {
-        const tmp = document.createElement('DIV');
-        tmp.innerHTML = html || '';
-        return tmp.textContent || tmp.innerText || '';
-    };
+    // Parsed in a separate document, so the markup is only read for its text
+    const strip = html => new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent;
 
     // how much do we trust the metadata from the models repo? about this much
-    const displayName = strip(model.display_name || model.name).replace(/.*\//g, '');
-    const description = strip(model.description);
-    const tags = model.tags ? model.tags.map(strip) : [];
-    const url = strip(model.url);
-    const style = strip(model.style);
+    const displayName = escapeHtml(strip(model.display_name || model.name).replace(/.*\//g, ''));
+    const description = escapeHtml(strip(model.description));
+    const tags = model.tags ? model.tags.map(tag => escapeHtml(strip(tag))) : [];
+    const modelUrl = strip(model.url).trim();
+    const url = /^https?:\/\//i.test(modelUrl) ? escapeHtml(modelUrl) : '';
+    const style = escapeHtml(strip(model.style));
 
-    const workerInfo = hordeModelQueueStateString(model);
+    const workerInfo = escapeHtml(hordeModelQueueStateString(model));
     const isPopular = model.tags?.includes('popular');
     const descriptionDiv = description ? `<div class="horde-model-description">${description}</div>` : '';
     const tagSpans = tags.length > 0 &&

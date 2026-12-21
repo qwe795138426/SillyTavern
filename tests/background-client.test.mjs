@@ -33,7 +33,7 @@ function client(remote = [{ chat_metadata: { integrity: 'new' } }, { mes: 'remot
     const noop = () => {};
     const scope = {
         loadedChat: { avatar: 'Bob.png', fileName: 'A', version: 'v1', integrity: 'abc', baseline: sha256(JSON.stringify([{}, chat])) },
-        this_edit_mes_id: undefined, is_delete_mode: false, isChatSaving: false, unconfirmedMessages: new WeakSet(), unknownTurns: new WeakSet(),
+        this_edit_mes_id: undefined, is_delete_mode: false, isChatSaving: false, areChatSavesPaused: false, chatLoadFailed: false, isChatLoading: false, chatLoadCount: 0, unconfirmedMessages: new WeakSet(), unknownTurns: new WeakSet(),
         groups: [{ id: 'g', chat_id: 'A' }], groupChatLoadGeneration: 1, groupSaveSession: undefined, editGroup: noop,
         cancelDebouncedChatSave: noop, saveTokenCache: noop, DEFAULT_SAVE_EDIT_TIMEOUT: 1000,
         waitUntilCondition: async test => { if (!test()) throw Error('busy'); },
@@ -64,7 +64,7 @@ function client(remote = [{ chat_metadata: { integrity: 'new' } }, { mes: 'remot
         },
         streamingProcessor: null, t: String.raw, compressRequest: async x => x, console: { error: noop }, ...overrides,
     };
-    const methods = ['captureChatSession', 'hasUnconfirmedGeneration', 'chatSnapshot', 'ensureSwipes', 'syncMesToSwipe', 'installChat', 'syncRemoteChat',
+    const methods = ['startChatLoad', 'watchChatLoads', 'captureChatSession', 'hasUnconfirmedGeneration', 'chatSnapshot', 'ensureSwipes', 'syncMesToSwipe', 'installChat', 'syncRemoteChat',
         'getChatVersion', 'hasChatSaveConflict', 'ChatSaveDeadline', 'writeChatSnapshot', 'writeConditionalChat', 'saveChatConditional',
         'saveChat', 'captureDispatchChat', 'fetchGeneration', 'saveUserMessage', 'UserMessageSaveError', 'saveGenerationResult', 'GenerationSaveError'];
     const api = Function(...Object.keys(scope), `'use strict';\n${source}\n${methods.map(declaration).join('\n')}\n${groupCode}

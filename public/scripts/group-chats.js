@@ -82,6 +82,13 @@ import {
     unshallowCharacter,
     chatElement,
     ensureMessageMediaIsArray,
+    reloadAfterChatLoadError,
+    chatLoadFailed,
+    isChatLoading,
+    setChatLoading,
+    startChatLoad,
+    startChatOpen,
+    watchChatLoads,
 } from '../script.js';
 import { printTagList, createTagMapFromList, applyTagsOnCharacterSelect, tag_map, applyTagsOnGroupSelect, printTagFilters, tag_filter_type } from './tags.js';
 import { FILTER_TYPES, FilterHelper } from './filters.js';
@@ -285,25 +292,39 @@ export async function getGroupChat(groupId, reload = false) {
         return;
     }
 
-    const generation = ++groupChatLoadGeneration;
-    const session = getGroupSaveSession();
-    const chat_id = group.chat_id;
-    const isCurrent = () => generation === groupChatLoadGeneration && selected_group === groupId && getCurrentChatId() === chat_id;
-    await validateGroup(group);
-    await unshallowGroupMembers(groupId);
-    if (!isCurrent()) return;
-
-    let data;
-    try {
-        data = await loadGroupChat(chat_id);
-    } catch (error) {
-        if (isCurrent()) {
-            console.error(error);
-            toastr.error(t`Chat could not be loaded`);
-        }
+    // An open that was overtaken before its load started must not make the newer load look out of date.
+    if (selected_group !== groupId) {
         return;
     }
-    if (!isCurrent()) return;
+    const isOutdated = startChatLoad();
+    setChatLoading(true);
+    groupChatLoadGeneration++;
+    const session = getGroupSaveSession();
+    const chat_id = group.chat_id;
+    // A load that is answered after the user opened another chat must not fill that chat.
+    const isStale = () => isOutdated() || selected_group !== groupId
+        || group.chat_id !== chat_id || !session.owns();
+    let data;
+    try {
+        // Run validation before any loading
+        await validateGroup(group);
+        await unshallowGroupMembers(groupId);
+
+        if (isStale()) return;
+        data = await loadGroupChat(chat_id);
+    } catch (error) {
+        if (isStale()) {
+            console.warn('Ignored an error from a group chat load that is out of date:', error);
+            return;
+        }
+        await reloadAfterChatLoadError(error);
+        return;
+    }
+
+    if (isStale()) {
+        console.warn('Ignored a group chat load that is out of date');
+        return;
+    }
     const metadata = data?.[0]?.chat_metadata ?? {};
     const freshChat = !metadata.tainted && !data.length;
 
@@ -318,47 +339,68 @@ export async function getGroupChat(groupId, reload = false) {
     }
 
     await loadItemizedPrompts(chat_id);
-    if (!isCurrent()) return;
+    if (isStale()) {
+        return;
+    }
 
     if (group && Array.isArray(group.members) && freshChat) {
         chat.splice(0, chat.length);
-        chatElement.find('.mes').remove();
-        for (let member of group.members) {
-            const character = characters.find(x => x.avatar === member || x.name === member);
-            if (!character) {
-                continue;
-            }
-
-            const mes = await getFirstCharacterMessage(character);
-            if (!isCurrent()) return;
-
-            // No first message
-            if (!(mes?.mes)) {
-                continue;
-            }
-
-            chat.push(mes);
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, (chat.length - 1), 'first_message');
-            if (!isCurrent()) return;
-            addOneMessage(mes);
-            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
-            if (!isCurrent()) return;
-        }
-        // The first on-disk header must carry the same integrity token as
-        // the loaded group, otherwise the first send bypasses conflict checks.
         updateChatMetadata(metadata, true);
+        chatElement.find('.mes').remove();
+        // Saves stay skipped until all greetings are in. A save of only some of them would make the new chat's save be refused.
+        try {
+            for (let member of group.members) {
+                const character = characters.find(x => x.avatar === member || x.name === member);
+                if (!character) {
+                    continue;
+                }
+
+                const mes = await getFirstCharacterMessage(character);
+
+                // No first message
+                if (!(mes?.mes)) {
+                    continue;
+                }
+
+                if (isStale()) {
+                    return;
+                }
+                chat.push(mes);
+                await eventSource.emit(event_types.MESSAGE_RECEIVED, (chat.length - 1), 'first_message');
+                if (isStale()) {
+                    return;
+                }
+                addOneMessage(mes);
+                await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
+                if (isStale()) return;
+            }
+        } catch (error) {
+            // Saves must not stay skipped after an error. The greetings already added can then be saved.
+            if (!isStale()) {
+                session.loading = false;
+                setChatLoading(false);
+            }
+            throw error;
+        }
+        if (isStale()) {
+            return;
+        }
+        setChatLoading(false);
         session.loading = false;
-        await saveGroupChat(groupId, false);
+        if (await saveGroupChat(groupId, false, false, true) === false) return;
     } else {
         chat.splice(0, chat.length, ...data);
         chat.forEach(ensureMessageMediaIsArray);
+        updateChatMetadata(metadata, true);
+        session.loading = false;
+        setChatLoading(false);
         chatElement.find('.mes').remove();
         await printMessages();
     }
 
-    if (!isCurrent()) return;
-    updateChatMetadata(metadata, true);
-    session.loading = false;
+    if (isStale()) {
+        return;
+    }
 
     if (reload) {
         select_group_chats(groupId, true);
@@ -667,11 +709,17 @@ function resetSelectedGroup() {
  * @param {string} groupId Group ID
  * @param {boolean} shouldSaveGroup Whether to save the group after saving the chat
  * @param {boolean} force Force the saving on integrity error
- * @param {AbortSignal} [signal] Pre-generation save deadline. Never force an overwrite on this path.
+ * @param {AbortSignal|boolean} [signal] Pre-generation save deadline or new-chat flag.
  * @param {object} [deadline] Bounded conditional save observer, independent of the write lock.
+ * @param {boolean} [newChat] Refuse to replace a chat containing messages.
  * @returns {Promise<void|false>} False if persistence was not confirmed.
  */
-async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = undefined, deadline = undefined) {
+async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = undefined, deadline = undefined, newChat = false) {
+    if (chatLoadFailed || isChatLoading) return false;
+    if (typeof signal === 'boolean') {
+        newChat = signal;
+        signal = undefined;
+    }
     const session = getGroupSaveSession();
     if (session.loading || session.saveUnknown || session.pending || (deadline && deadline.session !== session)) return false;
     const owner = deadline ?? new ChatSaveDeadline(session);
@@ -679,7 +727,7 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = u
         let release;
         session.pending = new Promise(resolve => { release = resolve; });
         try {
-            return await writeGroupChat(groupId, shouldSaveGroup, force, signal, owner, !deadline && !signal);
+            return await writeGroupChat(groupId, shouldSaveGroup, force, signal, owner, !deadline && !signal, newChat);
         } catch (error) {
             if (!owner.started) throw error;
             console.error('Error saving group chat', error);
@@ -692,15 +740,16 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = u
     return deadline ? write() : owner.observe(write, false);
 }
 
-async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline, manual) {
+async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline, manual, newChat = false) {
     const group = groups.find(x => x.id == groupId);
     if (!group) {
         console.warn('Group not found', groupId);
         return false;
     }
     const chatId = group.chat_id;
+    const isLoadStarted = watchChatLoads();
     const generation = groupChatLoadGeneration;
-    const stillCurrent = () => generation === groupChatLoadGeneration && selected_group === groupId
+    const stillCurrent = () => !isLoadStarted() && generation === groupChatLoadGeneration && selected_group === groupId
         && groups.find(x => x.id == groupId)?.chat_id === chatId;
     group.date_last_chat = Date.now();
     /** @type {ChatHeader} */
@@ -712,7 +761,7 @@ async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline,
     const compression = compressRequest({
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId, chat: [chatHeader, ...chat], force: force }),
+        body: JSON.stringify({ id: chatId, chat: [chatHeader, ...chat], force: force, new_chat: newChat }),
     });
     const saveGroupChatRequest = await Promise.race([deadline.timeout, compression]);
     if (!stillCurrent() || deadline.failure) return false;
@@ -730,6 +779,11 @@ async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline,
         }
 
         if (!stillCurrent() || deadline.failure) return false;
+        // A new chat is refused when the chat file has messages that were not loaded.
+        if (newChat) {
+            return await reloadAfterChatLoadError(new Error('A new chat would replace an existing chat file'));
+        }
+
         const popupResult = await Popup.show.input(
             t`ERROR: Chat integrity check failed while saving the file.`,
             t`<p>After you click OK, the page will be reloaded to prevent data corruption.</p>
@@ -852,6 +906,8 @@ async function getGroups() {
     if (response.ok) {
         /** @type {Group[]} */
         const data = await response.json();
+        // The open chat is the client's to change, as in getOneCharacter.
+        const openChatId = groups.find(x => x.id === selected_group)?.chat_id;
         groups = data.slice();
 
         // Convert groups to new format
@@ -876,6 +932,11 @@ async function getGroups() {
             if (Array.isArray(group.chats) && group.chats.some(x => typeof x === 'number')) {
                 group.chats = group.chats.map(x => String(x));
             }
+        }
+
+        const openGroup = groups.find(x => x.id === selected_group);
+        if (openGroup && openChatId) {
+            openGroup.chat_id = openChatId;
         }
     }
 }
@@ -1522,6 +1583,7 @@ async function groupChatAutoModeWorker() {
 
     if (groupAutoModeAbortController) return;
     const controller = groupAutoModeAbortController = new AbortController();
+    setExternalAbortController(controller);
     try {
         await generateGroupWrapper(true, 'auto', { signal: controller.signal });
     } catch {
@@ -2148,11 +2210,15 @@ export async function openGroupById(groupId) {
         select_group_chats(groupId, false);
 
         if (selected_group !== groupId) {
+            const isOpenOutdated = startChatOpen();
             groupChatQueueOrder = new Map();
             setCharacterId(undefined);
             setCharacterName('');
             resetSelectedGroup();
             await clearChat({ clearData: true });
+            if (isOpenOutdated()) {
+                return false;
+            }
             cancelTtsPlay();
             selected_group = groupId;
             setEditedMessageId(undefined);
@@ -2262,13 +2328,23 @@ export async function createNewGroupChat(groupId) {
         return;
     }
 
+    if (selected_group !== groupId) {
+        return;
+    }
+    const isOpenOutdated = startChatOpen();
     await clearChat({ clearData: true });
+    if (isOpenOutdated() || selected_group !== groupId) {
+        return;
+    }
     const newChatName = humanizedDateTime();
     group.chats.push(newChatName);
     group.chat_id = newChatName;
     updateChatMetadata({}, true);
 
     await editGroup(group.id, true, false);
+    if (isOpenOutdated() || selected_group !== groupId || group.chat_id !== newChatName) {
+        return;
+    }
     await getGroupChat(group.id);
 }
 
@@ -2311,20 +2387,34 @@ export async function getGroupPastChats(groupId) {
  * @returns {Promise<void>}
  */
 export async function openGroupChat(groupId, chatId) {
+    if (selected_group !== groupId || !groups.find(x => x.id === groupId)?.chats.includes(chatId)) {
+        return;
+    }
+    const isOpenOutdated = startChatOpen();
+    // Once another chat, group or character is opened, this open stops, so that it doesn't clear that chat or make its own chat the group's chat again.
+    const isOutdated = () => isOpenOutdated() || selected_group !== groupId;
+
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
     const group = groups.find(x => x.id === groupId);
 
-    if (!group || !group.chats.includes(chatId)) {
+    if (!group || !group.chats.includes(chatId) || isOutdated()) {
         return;
     }
 
     await clearChat({ clearData: true });
+    if (isOutdated()) {
+        return;
+    }
     group.chat_id = chatId;
     group.date_last_chat = Date.now();
     updateChatMetadata({}, true);
 
-    await editGroup(groupId, true, false);
+    // Save the group after the chat loads, so that a chat that can't be loaded doesn't become the group's chat.
     await getGroupChat(groupId);
+    if (isOutdated() || group.chat_id !== chatId) {
+        return;
+    }
+    await editGroup(groupId, true, false);
 }
 
 /**

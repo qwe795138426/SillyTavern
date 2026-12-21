@@ -44,7 +44,7 @@ async function save(size) {
     let wire, hashMs = 0, digests = 0;
     const saveChat = functions(['saveChat', 'ChatSaveDeadline', 'writeChatSnapshot', 'getChatVersion', 'chatSnapshot'], {
         chat, chat_metadata: metadata, this_chid: 0, characters: [{ avatar: session.avatar, name: 'A', chat: session.fileName }],
-        loadedChat: session, chatLoadGeneration: 1, selected_group: null, streamingProcessor: null, createChatDelta, serializeChatRows,
+        loadedChat: session, chatLoadGeneration: 1, chatLoadFailed: false, isChatLoading: false, areChatSavesPaused: false, selected_group: null, streamingProcessor: null, createChatDelta, serializeChatRows,
         getRequestHeaders: () => ({}), compressRequest: async req => req,
         sha256(input) {
             const start = performance.now();
@@ -100,7 +100,7 @@ function render(size, countReads = false, pagination = false) {
         eventSource: { emit: noop }, event_types: {},
         SCROLL_BEHAVIOR: { NONE: 0 }, this_chid: undefined, user_avatar: '', system_avatar: '', power_user: {},
         getThumbnailUrl: noop, timestampToMoment: () => ({ isValid: () => false }), messageFormatting: text => text ?? '',
-        formatGenerationTimer: () => ({}), updateReasoningUI: noop, appendMediaToMessage: noop, addCopyToCodeBlocks: noop, updateSwipeCounter: noop,
+        formatGenerationTimer: () => ({}), updateReasoningUI: noop, appendMediaToMessage: noop, addCopyToCodeBlocks: noop, updateSwipeCounter: noop, renderSwipeToolCalls: noop,
         applyCharacterTagsToMessageDivs: noop, lodash: { range: noop }, refreshSwipeButtons: noop, applyStylePins: noop, updateEditArrowClasses: noop,
         console: { info: noop, debug: noop },
     });

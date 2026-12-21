@@ -265,7 +265,7 @@ test('expressions: generation without settings event or rejected generation leav
     const { getExpressionLabel } = fixture('scripts/extensions/expressions/index.js', 'inApiCall getExpressionLabel onTextGenSettingsReady', {
         extension_settings: { expressions: { api: 'llm', promptType: 'raw', fallback_expression: 'fallback' } },
         EXPRESSION_API: { llm: 'llm' }, PROMPT_TYPE: { raw: 'raw' }, eventSource, event_types: events, modules: [],
-        sampleClassifyText: identity, waitUntilCondition: noop, getExpressionsList: () => ['smile'], substituteParamsExtended: () => 'prompt',
+        t: String.raw, sampleClassifyText: identity, waitUntilCondition: noop, getExpressionsList: () => ['smile'], substituteParamsExtended: () => 'prompt',
         generateRaw: async ({ prompt }) => { if (prompt === 'error') throw Error('rejected'); return 'smile'; }, parseLlmResponse: identity, toastr: { error: noop },
     }, 'getExpressionLabel');
     assert.equal(await getExpressionLabel('ok'), 'smile');
@@ -363,7 +363,8 @@ test('editor: removing an embedded lorebook preserves extension fields at FormDa
 test('chat: out-of-order returns and HTTP failures cannot replace messages or start a fresh chat', async () => {
     const chat = [], characters = [{ name: 'Test', avatar: 'test.png', chat: 'A' }], loads = [];
     const gate = Promise.withResolvers();
-    const { getChat } = fixture('script.js', 'chatLoadGeneration loadedChat chatSnapshot ensureSwipes syncMesToSwipe installChat getChat', {
+    const { getChat } = fixture('script.js', 'chatLoadCount startChatLoad watchChatLoads chatLoadGeneration loadedChat chatSnapshot ensureSwipes syncMesToSwipe installChat getChat', {
+        isChatLoading: false, reloadAfterChatLoadError: error => { throw error; },
         sha256: identity, chat, characters, this_chid: 0, selected_group: null, unshallowCharacter: noop, getRequestHeaders: noop, chat_metadata: {},
         ensureMessageMediaIsArray: noop, uuidv4: () => 'test', getChatResult: async () => loads.push(chat[0]?.mes),
         eventSource: { emit: noop }, event_types: events, delay: () => new Promise(noop), debounce_timeout: {},
@@ -380,14 +381,16 @@ test('chat: out-of-order returns and HTTP failures cannot replace messages or st
     gate.resolve(reply([{}, { mes: 'A' }]));
     await old;
     characters[0].chat = 'failed';
-    await getChat();
+    await assert.rejects(getChat(), /Chat could not be loaded/);
     assert.deepEqual([chat[0].mes, loads], ['B', ['B']]);
 });
 
 test('group chat: failed or obsolete load must not trigger fresh chat save', async () => {
     const group = { id: 'g', chat_id: 'A', members: [] };
     const gate = Promise.withResolvers(), saves = [];
+    const { startChatLoad } = fixture('script.js', 'chatLoadCount startChatLoad watchChatLoads', {}, 'startChatLoad');
     const { getGroupChat } = fixture('scripts/group-chats.js', 'groupChatLoadGeneration groupSaveSession captureGroupSession getGroupSaveSession loadGroupChat getGroupChat', {
+        startChatLoad, setChatLoading: noop, reloadAfterChatLoadError: error => { throw error; },
         groups: [group], selected_group: 'g', getCurrentChatId: () => group.chat_id, chat: [], getRequestHeaders: noop,
         fetch: (_, { body }) => JSON.parse(body).id === 'A' ? gate.promise : { ok: false }, validateGroup: noop, unshallowGroupMembers: noop,
         uuidv4: noop, loadItemizedPrompts: noop, chatElement: { find: () => ({ remove: noop }) }, saveGroupChat: () => saves.push('save'),
@@ -396,7 +399,7 @@ test('group chat: failed or obsolete load must not trigger fresh chat save', asy
     const pending = getGroupChat('g');
     await tick();
     group.chat_id = 'B';
-    await getGroupChat('g');
+    await assert.rejects(getGroupChat('g'), /Could not load group chat/);
     gate.resolve(reply([]));
     await pending;
     assert.deepEqual(saves, []);
@@ -404,7 +407,7 @@ test('group chat: failed or obsolete load must not trigger fresh chat save', asy
 
 function world(fetch, updated = noop) {
     return fixture('scripts/world-info.js', 'worldInfoCache worldInfoLoads worldInfoWrites saveWorldDebounced cancelWorldSave queueWorldWrite loadWorldInfo _save saveWorldInfo deleteWorldInfo', {
-        ...timers, debounce_timeout: { relaxed: 1 }, StructuredCloneMap, fetch, getRequestHeaders: noop,
+        migrateWorldInfoData: noop, ...timers, debounce_timeout: { relaxed: 1 }, StructuredCloneMap, fetch, getRequestHeaders: noop,
         event_types: events, eventSource: { emit: updated }, world_names: ['A'], selected_world_info: [],
         updateWorldInfoList: noop, $: () => ({ trigger: noop, val: noop }), power_user: {},
     }, 'worldInfoCache loadWorldInfo saveWorldInfo deleteWorldInfo');
@@ -624,7 +627,7 @@ test('chat preview: cold, warm, same-size atomic replacement with restored mtime
     });
     assert.deepEqual(responseHeaders, { 'X-ST-Chat-Version': 'new', 'X-ST-Chat-Delta': 'splice-v1' });
     assert.deepEqual(firstReply, []);
-    await assert.rejects(getChatData(dir));
+    assert.throws(() => getChatData(dir));
     assert.deepEqual(await getChatData(file), []);
     function replace(mes) {
         fs.writeFileSync(file + '.new', '{"chat_metadata":{"note":"test"}}\n' + JSON.stringify({ name: 'A', mes }));
@@ -668,7 +671,7 @@ test('groups: stale overwrite confirmation cannot send another chat and normal r
         const posted = [], updates = [];
         const { ChatSaveDeadline } = fixture('script.js', 'ChatSaveDeadline');
         const { saveGroupChat, getGroupSaveSession } = fixture('scripts/group-chats.js', 'groupSaveSession captureGroupSession getGroupSaveSession saveGroupChat writeGroupChat', {
-            ChatSaveDeadline, groups: [group], selected_group: 'A', groupChatLoadGeneration: 1, getCurrentChatId: () => group.chat_id, chat, chat_metadata: { integrity: 'one' },
+            ChatSaveDeadline, chatLoadFailed: false, isChatLoading: false, watchChatLoads: () => () => false, groups: [group], selected_group: 'A', groupChatLoadGeneration: 1, getCurrentChatId: () => group.chat_id, chat, chat_metadata: { integrity: 'one' },
             getRequestHeaders: noop, compressRequest: identity, t: String.raw, editGroup: id => updates.push(id),
             fetch: async (_, options) => {
                 posted.push(JSON.parse(options.body));

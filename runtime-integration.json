@@ -1,5 +1,7 @@
 {
   "schemaVersion": 1,
+  "upstreamVersion": "1.20.1",
+  "upstreamCommit": "591f1ebe607ef8939317be695b4c6235b98ae4fc",
   "hostRepository": "https://github.com/qwe795138426/SillyTavern",
   "hostBranch": "maintenance/integration",
   "runtime": {
