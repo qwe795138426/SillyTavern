@@ -755,7 +755,7 @@ function generationNotice(message, draft = '') {
 }
 
 function unknownGeneration() {
-    generationNotice('生成结果未知，可能已经计费。请检查任务记录、聊天和用量，勿重复发送。');
+    generationNotice('酒馆生成请求结果未知，可能已经计费。请核对聊天、任务记录和用量，勿重复发送。Anima 自动状态另行记录。');
 }
 
 export async function fetchGeneration(url, options) {

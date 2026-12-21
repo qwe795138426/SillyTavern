@@ -51,8 +51,8 @@ export function inspectBackgroundEffects() {
     return { registered: effects.size, timers: Number(!!effectTimer), cached: cachedReply?.input.length ?? 0, limit: replyCacheLimit };
 }
 
-export function registerBackgroundEffect(op, enabled, run) {
-    const handler = { enabled, run, key: Symbol() };
+export function registerBackgroundEffect(op, enabled, run, recover = undefined) {
+    const handler = { enabled, run, recover, key: Symbol() };
     effects.set(op, handler);
     scheduleEffects();
     return () => {
@@ -219,7 +219,8 @@ export async function processBackgroundEffects(timerOwner = undefined) {
     const warn = op => {
         if (warned.has(last)) return;
         warned.add(last);
-        toastr.warning(`${label(op)} 的目标或执行结果无法确认。已停止自动重发，请核对聊天、插件记录和用量。`, undefined, { timeOut: 0, closeButton: true });
+        const prefix = op === 'anima.status' ? 'Anima 自动状态未确认（不是主回复）。打开任务管理查看阶段及可恢复结果。' : `${label(op)} 的目标或执行结果无法确认。`;
+        toastr.warning(`${prefix}已停止自动重发，请核对聊天、插件记录和用量。`, undefined, { timeOut: 0, closeButton: true });
     };
     let revisit;
     processing.add(last);
@@ -231,15 +232,16 @@ export async function processBackgroundEffects(timerOwner = undefined) {
             let token, settled, phase;
             let started = false, startRequested = false, issued = false, closed = false, prepared = false, scheduled = false;
             const binding = scheduling;
-            const rpc = async (action, range = undefined) => {
+            const trace = op === 'anima.status' && typeof handler.recover === 'function';
+            const rpc = async (action, range = undefined, detail = {}) => {
                 if (!valid()) throw new Error('Changed reply');
                 const result = await fetch(endpoint + '/effects', {
                     method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
-                    body: JSON.stringify({ ...dest, op, reply, token, action, range, phase, ordinary, version: getChatVersion() }),
+                    body: JSON.stringify({ ...dest, op, reply, token, action, range, phase, ordinary, version: getChatVersion(), ...(trace && { trace, ...detail }) }),
                 });
                 if (!result.ok) throw new Error('Receipt unavailable');
                 const data = await result.json();
-                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
+                if (typeof runtimeEvents !== 'undefined' && !(trace && action === 'progress' && detail.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
                 if (!valid() || (data.state === 'stale' && action !== 'claim')) throw new Error('Changed reply');
                 return data;
             };
@@ -305,6 +307,22 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 if (!current() || typeof claim.token !== 'string' || !claim.token) return;
                 token = claim.token;
                 const result = await handler.run({ index, last, current, begin, check, beginRange, finishRange, ordinary,
+                    ...(trace && {
+                        async report(stage, httpStatus) {
+                            if (!started || !current()) return;
+                            // Expose only known stage names, never plugin-supplied text or data.
+                            if (typeof runtimeEvents !== 'undefined' && ['first', 'received', 'parsed', 'invalid', 'network', 'timeout', 'http', 'empty', 'format', 'cancelled', 'save', 'written', 'worldbook', 'unchanged'].includes(stage)) {
+                                runtimeEvents.emit('effect', { op: label(op), action: 'progress', state: stage });
+                            }
+                            // Telemetry is not a grant. A lost progress ACK must not cause a retry or suppress a valid result.
+                            await rpc('progress', undefined, { phase: stage, httpStatus }).catch(() => {});
+                        },
+                        async checkpoint(data) {
+                            if (!started || !current()) throw Error('Status checkpoint unavailable');
+                            // Independent check() still gates the write if the optional cache is unavailable.
+                            await rpc('checkpoint', undefined, { data }).catch(() => {});
+                        },
+                    }),
                     version: getChatVersion(), schedule, progress, onSettled: fn => { settled = fn; },
                     prepareStatus(data) {
                         if (op !== 'anima.status' || !started || prepared || !current()) throw new Error('Status commit unavailable');
@@ -357,6 +375,59 @@ export async function processBackgroundEffects(timerOwner = undefined) {
         else if (revisit && valid()) scheduleEffects(revisit);
         else if (chat.at(-1) === last && ordinaryTriggers.get(last)?.ops.size && (ordinaryTriggers.get(last) !== queued || valid())) scheduleEffects();
         if (!effectTimer) cachedReply = undefined;
+    }
+}
+
+// Explicit local commit only. This path has no model callback, claim, begin or dispatch ticket.
+export async function recoverAnimaStatus(task) {
+    const op = 'anima.status';
+    const handler = effects.get(op);
+    const dest = target();
+    const last = chat.at(-1);
+    if (!dest || dest.file !== task.file || dest.avatar !== task.avatar || !last || last.is_user || last.is_system || last.extra?.background_draft
+        || !handler?.recover || processing.has(last) || isGenerating() || pageSuspended || hasChatSaveConflict()) return false;
+    const owner = captureEffectOwner();
+    const reply = replyHash();
+    const version = getChatVersion();
+    const epoch = pageEpoch;
+    let token, closed = false, prepared = false;
+    const current = () => !closed && epoch === pageEpoch && !pageSuspended && !isGenerating() && effects.get(op) === handler && handler.enabled()
+        && owner.confirmed() && replyHash() === reply && (prepared || version === getChatVersion());
+    const rpc = async (action, phase = undefined) => {
+        if (!current()) throw Error('Status target changed');
+        const response = await fetch(endpoint + '/effects', {
+            method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
+            body: JSON.stringify({ ...dest, ordinary: !last.extra?.background_id, version: getChatVersion(), op, action, reply, token, phase,
+                recoverUntil: task.plugins?.find(p => p.op === op)?.recoverUntil }),
+        });
+        if (!response.ok) throw Error('Receipt unavailable');
+        return response.json();
+    };
+    processing.add(last);
+    try {
+        const result = await rpc('recover');
+        if (result.state !== 'running' || !result.token || !result.data || !current()) return false;
+        token = result.token;
+        const ok = await handler.recover({ last, index: chat.length - 1, current,
+            async check() {
+                if ((await rpc('check')).state !== 'running' || !current()) throw Error('Status recovery expired');
+            },
+            report: stage => rpc('progress', stage).catch(() => {}),
+            prepareStatus(data) {
+                if (prepared || !current()) throw Error('Status target changed');
+                prepared = true;
+                return { message: owner.status(data), canSave: () => !closed && !pageSuspended && epoch === pageEpoch && !isGenerating()
+                    && effects.get(op) === handler && handler.enabled() && version === getChatVersion() && owner.matches() };
+            },
+        }, result.data);
+        if (ok !== true || !current()) return false;
+        const done = await rpc('done');
+        token = undefined;
+        return done.state === 'done';
+    } finally {
+        if (token) await rpc('unknown').catch(() => {});
+        closed = true;
+        processing.delete(last);
     }
 }
 

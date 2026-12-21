@@ -300,6 +300,16 @@ async function browser(mode, json, holdSave, memory) {
             if (chat.at(-1).variables?.anima_data !== undefined) throw Error('unconfirmed status');
             if (await host.saveChatConditional() === false || !host.captureChatSession('confirmed')()) throw Error('partial settings save');
             await bg.processBackgroundEffects();
+            if (mode === 'restore-partial') {
+                if (chat.at(-1).variables?.anima_data !== undefined) throw Error('fault did not prevent commit');
+                const { tasks } = await (await fetch('/api/background-generation/tasks', {
+                    method: 'POST', headers: host.getRequestHeaders(), body: JSON.stringify({ action: 'list', page: 0 }),
+                })).json();
+                const task = tasks.find(t => t.file === 'test');
+                if (!task?.plugins.some(p => p.state === 'unknown' && p.recoverUntil > Date.now())) throw Error('no checkpoint');
+                if (!await bg.recoverAnimaStatus(task)) throw Error('restore failed');
+                if (await bg.recoverAnimaStatus(task)) throw Error('duplicate restore');
+            }
             if (chat.at(-1).variables?.anima_data?.state !== 'saved' || ctx().chatMetadata.anima_last_summarized_id !== undefined) throw Error('partial state');
             ctx().chatMetadata.anima_config.auto_run = true;
             if (memory) window.Gaigai.config_obj.masterSwitch = true;
@@ -479,6 +489,7 @@ const memoryCases = ['storage', 'swipe', 'swipe-guard'];
 const cases = ['user-tail', 'recovered', 'online', 'progress', 'edited', 'disabled', 'threshold', 'tabs', 'partial', 'cas',
     'ack-stream', 'ack-json', 'ack-progress', 'ack-partial', 'ack-disabled', 'ack-threshold', 'ack-edit', 'ack-switch', 'ack-other', 'ack-missing',
     'ack-mismatch', 'ack-content', 'ack-meta', 'ack-candidate', 'ack-inflight'];
+if (!memory) cases.push('restore-partial');
 if (memory) cases.push(...memoryCases);
 for (const mode of cases) test(`stream ${mode} through real host, ${suite}, HTTP and disk`, { skip: !process.env.ST_STREAM_BROWSER, timeout: 40000 }, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-stream-'));
@@ -579,7 +590,15 @@ for (const mode of cases) test(`stream ${mode} through real host, ${suite}, HTTP
         next();
     });
     const actions = [];
+    let staged = false;
     app.post('/api/background-generation/effects', (req, res, next) => {
+        if (mode === 'restore-partial' && req.body.op === 'anima.status') {
+            if (req.body.action === 'checkpoint') staged = true;
+            if (staged && req.body.action === 'check') {
+                staged = false;
+                return res.sendStatus(503);
+            }
+        }
         if (req.body.action === 'start') starts.push(req.body.op);
         if (req.body.op === 'anima.summary') actions.push([req.body.action, req.body.range]);
         next();
@@ -707,7 +726,10 @@ for (const mode of cases) test(`stream ${mode} through real host, ${suite}, HTTP
             return;
         }
         const receipt = JSON.parse(fs.readFileSync(path.join(receipts, fs.readdirSync(receipts)[0]), 'utf8'));
-        const expectedTasks = { 'anima.status': { state: 'done' }, 'anima.summary': { state: 'done' } };
+        const { queuedAt, endedAt, firstMs } = receipt.tasks['anima.status'];
+        assert.ok(Number.isSafeInteger(queuedAt) && Number.isSafeInteger(endedAt) && endedAt >= queuedAt);
+        assert.ok(Number.isSafeInteger(firstMs) && firstMs >= 0 && firstMs <= endedAt - queuedAt);
+        const expectedTasks = { 'anima.status': { state: 'done', stage: 'done', dispatched: true, traced: true, queuedAt, endedAt, firstMs }, 'anima.summary': { state: 'done' } };
         if (memory) expectedTasks['memory.table'] = { state: 'done' };
         if (mode.startsWith('ack-')) assert.deepEqual(starts.sort(), Object.keys(expectedTasks).sort());
         assert.equal(receipt.version, data.version);

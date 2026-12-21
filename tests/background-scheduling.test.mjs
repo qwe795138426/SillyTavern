@@ -14,6 +14,35 @@ const source = (readFileSync(new URL('../public/scripts/util/background-polling.
 const noop = () => {};
 const op = 'anima.status';
 
+test('explicit recovery is commit-only and checks ownership across the RPC', async () => {
+    for (const changed of [false, true]) {
+        const c = client();
+        let writes = 0;
+        c.mock.answer = async ({ action }) => {
+            if (action === 'recover') {
+                if (changed) c.chat.at(-1).swipe_id++;
+                return { state: 'running', token: 'recovery', data: { hp: 7 } };
+            }
+            return { state: action === 'done' ? 'done' : 'running' };
+        };
+        c.registerBackgroundEffect(op, () => true, () => assert.fail('paid handler'), async (effect, data) => {
+            assert.equal(effect.begin, undefined);
+            assert.equal(effect.dispatchTicket, undefined);
+            await effect.check();
+            const patch = effect.prepareStatus(data);
+            effect.last.mes = effect.last.swipes[0] = patch.message;
+            effect.last.variables = [{ anima_data: data }];
+            assert.ok(patch.canSave());
+            writes++;
+            return true;
+        });
+        const task = { avatar: 'A.png', file: 'synthetic', plugins: [{ op, recoverUntil: Date.now() + 5000 }] };
+        assert.equal(await c.recoverAnimaStatus(task), !changed);
+        assert.equal(writes, changed ? 0 : 1);
+        assert.deepEqual(c.calls.map(r => r.action), changed ? ['recover'] : ['recover', 'check', 'done']);
+    }
+});
+
 function client(size = 16, warn = noop) {
     const chat = Array.from({ length: size }, (_, i) => {
         const mes = `消息 ${i} ` + '合成消息 sample '.repeat(24);
@@ -63,7 +92,7 @@ function client(size = 16, warn = noop) {
             return { ok: true, headers: { get: () => mock.version }, json: async () => data };
         },
     };
-    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { initBackgroundGeneration, registerBackgroundEffect, schedulePluginEffects, processBackgroundEffects };`)(...Object.values(scope));
+    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { initBackgroundGeneration, registerBackgroundEffect, schedulePluginEffects, processBackgroundEffects, recoverAnimaStatus };`)(...Object.values(scope));
     return { ...api, chat, chat_metadata, characters, events, calls, stats, mock, timers, document: scope.document,
         schedule: (...ops) => api.schedulePluginEffects(chat.at(-1), ops),
         async advance(ms) {

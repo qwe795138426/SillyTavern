@@ -425,7 +425,7 @@ backgroundRouter.post('/effects', (req, res) => {
     try {
         const file = target(req.user, req.body);
         if (!file) return res.sendStatus(400);
-        if ((runtime?.paused && req.body.action === 'claim') || (generationPaused() && ['claim', 'start'].includes(req.body.action))) {
+        if ((runtime?.paused && ['claim', 'recover'].includes(req.body.action)) || (generationPaused() && ['claim', 'start', 'recover'].includes(req.body.action))) {
             return res.status(503).json({ state: 'paused' });
         }
         const statusQueue = req.body.op === 'anima.status' && req.body.action === 'progress' && req.body.phase === 'queue';

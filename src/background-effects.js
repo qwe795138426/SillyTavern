@@ -4,23 +4,53 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { withRecordLock, writeAtomicRecord } from './background-store.js';
 
-const stages = new Set(['queue', 'countdown', 'rejected', 'user', 'provider', 'received', 'invalid', 'commit', 'candidate', 'disabled', 'done']);
+// Only validated status objects, never raw provider replies. The receipt stores
+// an opaque lookup key, not the data. Restart, eviction or a new version fail closed.
+const candidates = new Map();
+const retention = 30 * 60 * 1000;
+function discard(key) {
+    clearTimeout(candidates.get(key)?.timer);
+    candidates.delete(key);
+}
+function checkpoint(target, version, reply, data, now) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    const json = JSON.stringify(data);
+    if (Buffer.byteLength(json) > 256 * 1024) return;
+    if (candidates.size >= 64) discard(candidates.keys().next().value);
+    const key = randomUUID();
+    const timer = setTimeout(() => discard(key), retention);
+    timer.unref();
+    candidates.set(key, { target, version, reply, json, expires: now + retention, timer });
+    return key;
+}
+const statusStages = new Set(['first', 'received', 'parsed', 'invalid', 'commit', 'network', 'timeout', 'http', 'empty', 'format', 'cancelled', 'save', 'written', 'worldbook', 'unchanged', 'restore']);
+const stages = new Set([...statusStages, 'queue', 'countdown', 'rejected', 'user', 'provider', 'candidate', 'disabled', 'done']);
 function diagnostics(task, state, now) {
     if (!stages.has(task?.stage) || !Number.isSafeInteger(task.queuedAt)) return {};
     const stage = task.stage;
-    const elapsed = Math.max(0, (Number.isSafeInteger(task.endedAt) ? task.endedAt : now) - task.queuedAt);
+    const end = Number.isSafeInteger(task.endedAt) ? task.endedAt : task.state === 'running' ? Math.min(now, task.time + runningTimeout) : now;
+    const elapsed = Math.max(0, end - task.queuedAt);
     const attempts = task.dispatched === true ? 1 : 0;
     const cancelledBy = ['user', 'candidate', 'disabled'].includes(stage) ? stage : undefined;
     let reason = stage;
     if (state === 'unknown') {
         reason = stage === 'invalid' ? 'invalid' : ['commit', 'received', 'candidate'].includes(stage) ? 'conflict' : 'external';
     } else if (state === 'skipped') reason = 'rejected';
-    return { elapsed, attempts, reason, cancelledBy };
+    const details = {};
+    if (task.traced) {
+        details.lastStage = stage;
+        if (Number.isSafeInteger(task.firstMs)) details.firstMs = task.firstMs;
+        if (Number.isSafeInteger(task.httpStatus)) details.httpStatus = task.httpStatus;
+        if (state === 'unknown' && task.state === 'running' && now >= task.time + runningTimeout) details.expired = true;
+    }
+    return { elapsed, attempts, reason, cancelledBy, ...details };
 }
 
 function finish(task, state, stage, now) {
     if (!task?.stage) return { state };
-    return { state, stage, queuedAt: task.queuedAt, dispatched: task.dispatched === true, endedAt: now };
+    return { state, stage, queuedAt: task.queuedAt, dispatched: task.dispatched === true, endedAt: now,
+        ...(task.traced && { traced: true, firstMs: task.firstMs, httpStatus: task.httpStatus,
+            checkpoint: state === 'unknown' && stage !== 'candidate' ? task.checkpoint : undefined }) };
 }
 
 const runningTimeout = 300000;
@@ -89,7 +119,12 @@ export function describeEffects(receipt, version) {
         if (state === 'reserved' && (stale || !(task.until > now))) state = undefined;
         if (!state && !receipt.ordinary && !stale) state = 'pending';
         if (['pending', 'reserved', 'running', 'unknown', 'skipped', 'done'].includes(state)) {
-            result.push({ op, state, ...diagnostics(task, state, now) });
+            const item = { op, state, ...diagnostics(task, state, now) };
+            const saved = candidates.get(task?.checkpoint);
+            if (op === 'anima.status' && state === 'unknown' && !stale && saved && saved.expires > now && saved.version === version && saved.reply === receipt.reply) {
+                item.recoverUntil = saved.expires;
+            }
+            result.push(item);
         }
     }
     return result;
@@ -197,6 +232,16 @@ export function updateEffect(user, file, version, body, observeLease = undefined
             change(next);
             return next;
         }
+        if (action === 'recover' && op === 'anima.status') {
+            const saved = candidates.get(task?.checkpoint);
+            const expired = task?.state === 'running' && now >= task.time + runningTimeout;
+            if (!saved || saved.expires !== body.recoverUntil || saved.target !== target || saved.version !== version || saved.reply !== reply || saved.expires <= now
+                || (task.state !== 'unknown' && !expired) || Object.values(receipt.tasks).some(t =>
+                (t.state === 'reserved' && t.until > now) || (t.state === 'running' && t.time + runningTimeout > now))) return { state: 'unavailable' };
+            const next = { ...task, state: 'running', stage: 'restore', time: now, token: randomUUID(), endedAt: undefined, sent: true };
+            change(next);
+            return { state: 'running', token: next.token, data: JSON.parse(saved.json) };
+        }
         if (!token || task?.token !== token) return { state: 'stale' };
         if (task.state === 'reserved') {
             if (task.until <= now) return { state: 'stale' };
@@ -209,12 +254,27 @@ export function updateEffect(user, file, version, body, observeLease = undefined
             if (action === 'release') return change(null);
             if (action === 'skip') return change(finish(task, 'skipped', task.stage, now));
             if (action === 'start') return change({ state: 'running', token, time: now,
-                ...(task.stage && { stage: 'provider', queuedAt: task.queuedAt, dispatched: true }) });
+                ...(task.stage && { stage: 'provider', queuedAt: task.queuedAt, dispatched: true }),
+                ...(op === 'anima.status' && body.trace === true && { traced: true, stage: 'provider', queuedAt: task.queuedAt ?? now, dispatched: true, legacy: !task.stage }) });
         }
         if (task.state === 'running') {
             if (now - task.time >= runningTimeout) return change(finish(task, 'unknown', task.stage, now));
-            if (action === 'dispatch' && fromProxy && op === 'anima.status' && task.stage === 'provider' && !task.sent) {
+            if (action === 'dispatch' && fromProxy && op === 'anima.status' && task.stage === 'provider' && !task.sent && !task.legacy) {
                 return change({ ...task, sent: true });
+            }
+            if (op === 'anima.status' && task.traced && action === 'checkpoint' && !task.checkpoint && task.stage !== 'restore') {
+                const key = checkpoint(target, version, reply, body.data, now);
+                return change({ ...task, checkpoint: key, stage: 'commit' });
+            }
+            if (op === 'anima.status' && task.traced && action === 'progress' && statusStages.has(body.phase)) {
+                const next = { ...task, stage: body.phase };
+                if (body.phase === 'first') next.firstMs ??= Math.max(0, now - task.time);
+                if (Number.isInteger(body.httpStatus) && body.httpStatus >= 400 && body.httpStatus <= 599) next.httpStatus = body.httpStatus;
+                if (body.phase === 'written') {
+                    discard(task.checkpoint);
+                    delete next.checkpoint;
+                }
+                return change(next);
             }
             if (action === 'progress' && task.stage && op === 'anima.status' && ['received', 'invalid', 'commit'].includes(body.phase)) {
                 return change({ ...task, stage: body.phase });
@@ -245,7 +305,8 @@ export function updateEffect(user, file, version, body, observeLease = undefined
                 return change(task);
             }
             if (action === 'done' || action === 'unknown') {
-                const stage = action === 'done' ? 'done' : body.phase === 'disabled' ? 'disabled' : task.stage;
+                if (action === 'done') discard(task.checkpoint);
+                const stage = action === 'done' ? (task.stage === 'unchanged' ? 'unchanged' : 'done') : body.phase === 'disabled' ? 'disabled' : task.stage;
                 return change(finish(task, action, stage, now));
             }
             if (action === 'check') return { state: 'running' };

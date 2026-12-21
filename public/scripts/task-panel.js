@@ -15,6 +15,9 @@ const states = {
     unknown: '结果不明，已停止自动重发，请核对写入和用量',
 };
 const stages = {
+    first: '已收到首包', parsed: '正在校验状态', network: '连接中断或网络错误', timeout: '等待状态接口超时',
+    http: '状态接口返回错误', empty: '响应为空', format: '响应格式错误', cancelled: '请求已中断', save: '聊天保存未确认',
+    written: '状态已保存，等待同步', worldbook: '状态已保存，世界书同步未确认', unchanged: '状态无变化', restore: '正在恢复本地状态', done: '已完成',
     queue: '等待模型队列', countdown: '等待倒计时确认', provider: '等待外部响应', received: '等待校验', commit: '等待提交',
     rejected: '执行前拒绝', invalid: '状态校验失败，未写入', conflict: '提交冲突，请核对已写入内容', external: '外部结果未知，请核对用量',
 };
@@ -39,7 +42,7 @@ function button(label, onclick) {
     return node;
 }
 
-function taskRow(task, cancel, review) {
+function taskRow(task, cancel, review, recover) {
     const row = element('section');
     row.append(element('hr'), element('strong', `${task.avatar.slice(0, -4)} / ${task.file}`));
     const job = task.generation;
@@ -63,11 +66,19 @@ function taskRow(task, cancel, review) {
     if (task.plugins.length) {
         const source = task.ordinary ? '普通回复' : '后台回复';
         row.append(element('div', `${source}插件${task.historical ? '（历史记录）' : ''}`));
-        for (const { op, state, reason, elapsed, attempts, cancelledBy } of task.plugins) {
-            const parts = [operations[op], stages[reason] ?? states[state]];
+        for (const { op, state, reason, elapsed, attempts, cancelledBy, lastStage, firstMs, httpStatus, recoverUntil, expired } of task.plugins) {
+            const parts = [operations[op], lastStage ? states[state] : stages[reason] ?? states[state]];
+            if (lastStage && stages[lastStage] && lastStage !== 'done') parts.push(stages[lastStage]);
+            if (expired) parts.push('确认期限已过');
+            if (httpStatus) parts.push('HTTP ' + httpStatus);
+            if (firstMs !== undefined) parts.push('首包 ' + firstMs + ' ms');
             if (attempts !== undefined) parts.push(`执行 ${attempts} 次`, `耗时 ${elapsed} ms`);
             if (cancellations[cancelledBy]) parts.push(`取消来源 ${cancellations[cancelledBy]}`);
             row.append(element('div', parts.join(' · ')));
+            if (recoverUntil > Date.now() && op === 'anima.status' && !task.historical) {
+                row.append(button('恢复已校验状态（不调用模型）', () => recover(task)));
+                row.append(element('small', '请先打开原聊天，有效至 ' + new Date(recoverUntil).toLocaleTimeString()));
+            }
         }
     }
     return row;
@@ -174,6 +185,22 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
         if (controller || !clock.active || !window.confirm(`确认已核对 ${avatar} / ${file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`)) return;
         void refresh(page, undefined, { action: 'review', avatar, file, reviewKey: generation.reviewKey });
     }
+    let restoring = false;
+    async function recover(task) {
+        if (restoring || controller || !clock.active || !window.confirm('仅将已校验状态写回当前聊天，不会调用模型。继续？')) return;
+        restoring = true;
+        try {
+            const { recoverAnimaStatus } = await import('./background-generation.js');
+            if (!dialog.open) return;
+            if (await recoverAnimaStatus(task)) toastr.success('Anima 状态已恢复，未重发模型请求。');
+            else toastr.warning('未确认恢复。请检查原聊天、保存版本和有效期。');
+        } catch {
+            toastr.warning('恢复结果未确认，请核对聊天。未重发模型请求。');
+        } finally {
+            restoring = false;
+            void refresh();
+        }
+    }
     async function refresh(target = page, cancelKey = undefined, reviewRequest = undefined) {
         if (controller || !dialog.open || !clock.active) return;
         clock.cancel();
@@ -200,7 +227,7 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
                 : await request({ action: 'list', page: target }, signal);
             if (!current()) return;
             const focusedKey = list.contains(document.activeElement) && document.activeElement.value;
-            list.replaceChildren(...result.tasks.map(task => taskRow(task, cancel, review)));
+            list.replaceChildren(...result.tasks.map(task => taskRow(task, cancel, review, recover)));
             if (target !== page) list.scrollTop = 0;
             if (focusedKey) [...list.querySelectorAll('button')].find(node => node.value === focusedKey)?.focus({ preventScroll: true });
             page = target;

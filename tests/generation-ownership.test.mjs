@@ -269,7 +269,7 @@ for (const mode of ['metadata', 'pending metadata', 'pending swipe', 'unknown cl
             },
         };
         const { triggerStatusUpdate } = evaluate({ ...env, ...utils, activeStatusUpdates: new Set(),
-            SillyTavern: { getContext: () => ctx }, window: { TavernHelper: helper, dispatchEvent: noop },
+            SillyTavern: { getContext: () => ctx }, window: { TavernHelper: helper, dispatchEvent: noop, Zod: { z: {} }, _: {} },
             getStatusSettings: noop, getContextData: noop, throwIfStatusSyncAborted: noop, showStatusChangeToast: noop,
             showStatusErrorToast: noop, isStatusAbortError: () => false, validateStatusData: data => data,
             constructStatusPrompt: async () => ({ messages: ['prompt'], baseStatus: { data: {} } }),
@@ -299,6 +299,7 @@ for (const mode of ['metadata', 'pending metadata', 'pending swipe', 'unknown cl
             syncStatusToWorldBook: () => worlds++,
         }, status, 'triggerStatusUpdate');
         const pilot = createStatusPilot({ context: () => ctx, configured: () => true, eligible: () => true,
+            recover: () => assert.fail('never auto-recover'),
             execute: effect => { task = effect; return triggerStatusUpdate(1, { effect, signal: effect.signal }); } });
         const run = async () => { ctx.schedulePluginEffects(last, ['anima.status']); await ctx.processBackgroundEffects(); };
         await run();
@@ -306,6 +307,7 @@ for (const mode of ['metadata', 'pending metadata', 'pending swipe', 'unknown cl
         assert.equal(writes, ['metadata', 'pending metadata', 'late edit', 'lost commit'].includes(mode) ? 1 : 0);
         const success = ['metadata', 'pending metadata'].includes(mode);
         assert.equal(worlds, success ? 1 : 0);
+        if (success) assert.equal(actions.filter(a => a === 'checkpoint').length, 1);
         assert.equal(actions.includes('done'), success);
         if (mode === 'metadata') {
             assert.deepEqual(last.variables, [{ unrelated: true, anima_data: { hp: 7 } }]);
