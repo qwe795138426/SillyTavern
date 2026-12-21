@@ -42,6 +42,27 @@ test('legacy trace is redacted, does not authorize dispatch and does not refresh
     assert.equal(rpc('recover').state, 'unavailable');
 });
 
+test('live status can wait beyond five minutes without replay or losing first-byte timing', t => {
+    const { rpc, read, row } = fixture(t);
+    const started = read().tasks['anima.status'].time;
+    const now = Date.now;
+    try {
+        let elapsed = 0;
+        Date.now = () => started + elapsed;
+        for (elapsed = 90000; elapsed <= 1800000; elapsed += 90000) {
+            assert.equal(rpc('renew', { token: 'wrong' }).state, 'stale');
+            assert.equal(rpc('renew').state, 'running');
+            assert.equal(rpc('claim').state, 'busy');
+        }
+        rpc('progress', { phase: 'first' });
+        assert.equal(row().firstMs, elapsed);
+        assert.equal(rpc('check').state, 'running');
+        assert.equal(rpc('done').state, 'done');
+        assert.equal(rpc('renew').state, 'stale');
+        assert.equal(rpc('claim').state, 'done');
+    } finally { Date.now = now; }
+});
+
 test('recovery rotates the token, excludes concurrent recovery and never grants dispatch', t => {
     const { rpc, row, read, body } = fixture(t);
     const data = { hp: 7, marker: 'PRIVATE' };
@@ -77,6 +98,7 @@ test('expired lease permits only checkpoint recovery, never model replay; cache 
     try {
         Date.now = () => started + 301000;
         assert.equal(row().expired, true);
+        assert.equal(rpc('renew').state, 'unknown');
         assert.equal(row().state, 'unknown');
         const recoverUntil = row().recoverUntil;
         assert.ok(recoverUntil > Date.now());

@@ -229,7 +229,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
             if (!valid()) return;
             if (effects.get(op) !== handler) continue;
             if (ordinary && (queued.ops.get(op) !== handler.key || !queued.ops.delete(op))) continue;
-            let token, settled, phase;
+            let token, settled, phase, renewal;
             let started = false, startRequested = false, issued = false, closed = false, prepared = false, scheduled = false;
             const binding = scheduling;
             const trace = op === 'anima.status' && typeof handler.recover === 'function';
@@ -241,7 +241,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 });
                 if (!result.ok) throw new Error('Receipt unavailable');
                 const data = await result.json();
-                if (typeof runtimeEvents !== 'undefined' && !(trace && action === 'progress' && detail.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
+                if (typeof runtimeEvents !== 'undefined' && action !== 'renew' && !(trace && action === 'progress' && detail.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
                 if (!valid() || (data.state === 'stale' && action !== 'claim')) throw new Error('Changed reply');
                 return data;
             };
@@ -271,6 +271,12 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 if ((await rpc('start')).state !== 'running') throw new Error('Cannot start plugin task');
                 started = true;
                 if (!current()) throw new Error('Changed plugin target');
+                // Renew the receipt only. Never repeat begin(), dispatch or the provider call.
+                if (trace) renewal = setInterval(async () => {
+                    try {
+                        if (current() && (await rpc('renew')).state !== 'running') clearInterval(renewal);
+                    } catch { /* An unavailable receipt never authorizes another request. */ }
+                }, 90000);
             };
             // User and assistant triggers can cover exactly the same paid batch.
             const beginRange = async (start, end) => {
@@ -366,6 +372,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 if (error?.message === 'Changed reply') return;
             } finally {
                 closed = true;
+                if (renewal !== undefined) clearInterval(renewal);
                 settled?.();
             }
         }

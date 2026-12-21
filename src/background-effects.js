@@ -259,6 +259,10 @@ export function updateEffect(user, file, version, body, observeLease = undefined
         }
         if (task.state === 'running') {
             if (now - task.time >= runningTimeout) return change(finish(task, 'unknown', task.stage, now));
+            // The original owner may extend a live status lease, never resurrect an expired one.
+            if (action === 'renew' && op === 'anima.status' && task.traced && task.stage !== 'restore') {
+                return change({ ...task, startedAt: task.startedAt ?? task.time, time: now });
+            }
             if (action === 'dispatch' && fromProxy && op === 'anima.status' && task.stage === 'provider' && !task.sent && !task.legacy) {
                 return change({ ...task, sent: true });
             }
@@ -268,7 +272,7 @@ export function updateEffect(user, file, version, body, observeLease = undefined
             }
             if (op === 'anima.status' && task.traced && action === 'progress' && statusStages.has(body.phase)) {
                 const next = { ...task, stage: body.phase };
-                if (body.phase === 'first') next.firstMs ??= Math.max(0, now - task.time);
+                if (body.phase === 'first') next.firstMs ??= Math.max(0, now - (task.startedAt ?? task.time));
                 if (Number.isInteger(body.httpStatus) && body.httpStatus >= 400 && body.httpStatus <= 599) next.httpStatus = body.httpStatus;
                 if (body.phase === 'written') {
                     discard(task.checkpoint);
