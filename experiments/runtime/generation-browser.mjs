@@ -401,8 +401,9 @@ export async function browserTest(base, api, calls) {
                 for (const script of scripts) await import(script.src);
                 // Anima starts asynchronously after TavernHelper and its local libraries.
                 const anima = await import('/scripts/extensions/third-party/Anima-Memory-System/index.js');
-                for (let i = 0; i < 100 && !anima.inspectStatusPilot(); i++) await new Promise(resolve => setTimeout(resolve, 50));
-                if (anima.inspectStatusPilot()?.mode !== 'legacy') throw Error('Anima startup incomplete');
+                const hosted = ${process.env.ST_ANIMA_HOSTED_ACCOUNT === 'default-user'};
+                for (let i = 0; i < 160 && (!anima.inspectStatusPilot()?.connected || (hosted && anima.inspectStatusPilot().mode !== 'active')); i++) await new Promise(resolve => setTimeout(resolve, 50));
+                if (!anima.inspectStatusPilot()?.connected || anima.inspectStatusPilot().mode !== (hosted ? 'active' : 'legacy')) throw Error('Anima startup incomplete');
                 return scripts.map(script => new URL(script.src).pathname);
             })()`);
             console.log('Loaded plugin modules', modules);
@@ -425,7 +426,12 @@ export async function browserTest(base, api, calls) {
             assert.deepEqual(result.changes, ['group-test'], 'a prompt-only regex must not re-emit CHAT_CHANGED');
             assert.deepEqual(result.saves.filter(([kind]) => kind === 'tool'), [['tool', 200]]);
             assert.ok(result.saves.every(([, status]) => status === 200));
-            const counts = await run(`(${serviceProbe})()`);
+            const counts = process.env.ST_ANIMA_HOSTED_ACCOUNT === 'default-user' ? await run(`(async () => {
+                const api = window.SillyTavern.getContext().services;
+                const status = api.list().find(item => item.id === 'anima.status');
+                if (status?.state !== 'active') throw Error('no active grant');
+                return status.state;
+            })()`) : await run(`(${serviceProbe})()`);
             assert.equal(calls.length - start, 9);
             console.log('Service center Chrome', counts, 'additional model calls 0');
             const cooperation = await run(`(${cooperationProbe})(${JSON.stringify(api)})`);

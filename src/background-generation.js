@@ -89,11 +89,11 @@ export function installBackgroundRuntime(next) {
 
 // Explicit pilot hook on the authenticated application only. Consume before the
 // first upstream byte, even if a browser replays the exact same proxy POST.
-export function installStatusDispatch(app) {
+export function installStatusDispatch(app, account = undefined) {
     if (!runtime || app.locals.consumeStatusDispatch) throw new Error('Status pilot unavailable');
     const binding = runtime;
     const consume = (user, ticket, hosted = false) => {
-        if (runtime !== binding || binding.paused || generationPaused() || !ticket) return false;
+        if (runtime !== binding || binding.paused || generationPaused() || !ticket || (account && account !== user?.profile?.handle)) return false;
         const file = target(user, ticket);
         if (!file) return false;
         const body = { ...ticket, op: 'anima.status', action: 'dispatch' };

@@ -28,11 +28,11 @@ const plugin = '/scripts/extensions/third-party/Anima-Memory-System';
 const modes = {
     retrieval: [0, 0], deny: [0, 0], regrant: [0, 0], revoke: [1, 0, '服务停用'], revokeCountdown: [0, 0],
     ...(process.env.ST_RUNTIME_SOAK === '1' && { soak: [0, 0] }),
-    legacyUnknown: [1, 0, '结果不明，已停止自动重发'], shadowUnknown: [1, 0, '外部结果未知'],
-    missing: [0, 0, '执行前拒绝'], error: [1, 0, '外部结果未知'],
+    legacyUnknown: [1, 0, '结果不明，已停止自动重发'], shadowUnknown: [1, 0, '状态接口返回错误 · HTTP 502'],
+    missing: [0, 0, '执行前拒绝'], error: [1, 0, '状态接口返回错误 · HTTP 500'],
     legacy: [1, 1, '已完成'], shadow: [1, 1, '已完成'], active: [1, 1, '已完成'], dual: [1, 1, '已完成'],
     summary: [0, 0, 'Anima 总结 · 已完成'], disabled: [0, 0], cancel: [0, 0, '执行前拒绝'], invalid: [1, 0, '状态校验失败'],
-    unknown: [1, 0, '外部结果未知'], replay: [1, 0, '外部结果未知'], conflict: [1, 0, '提交冲突'], swipe: [1, 0, '候选或输入改变'],
+    unknown: [1, 0, '状态接口返回错误 · HTTP 502'], replay: [1, 0, '状态接口返回错误 · HTTP 409'], conflict: [1, 0, '聊天保存未确认'], swipe: [1, 0, '候选或输入改变'],
     stop: [1, 0, '服务停用'], recovery: [1, 1, '已完成'], rollback: [2, 2, '已完成'],
 };
 for (const [mode, [calls, saves, label]] of Object.entries(modes)) {
@@ -209,6 +209,7 @@ for (const [mode, [calls, saves, label]] of Object.entries(modes)) {
             if (label) assert.ok(panel.includes(label), panel);
             if (mode === 'cancel') assert.ok(panel.includes('用户取消倒计时'), panel);
             if (mode === 'legacyUnknown') assert.deepEqual(routes, ['/forward']);
+            if (['shadowUnknown', 'error', 'unknown', 'replay', 'conflict'].includes(mode)) assert.ok(panel.includes('结果不明，已停止自动重发'));
             if (mode === 'regrant') assert.deepEqual([forwards, trace.length, pilot.connected], [0, 0, true]);
             if (!['legacy', 'legacyUnknown', 'disabled', 'summary', 'rollback', 'deny', 'regrant', 'revokeCountdown'].includes(mode)) {
                 const status = tasks.tasks[0].plugins.find(p => p.op === 'anima.status');

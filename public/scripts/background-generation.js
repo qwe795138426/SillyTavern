@@ -19,10 +19,10 @@ let scheduling;
 let pageEpoch = 0;
 
 /** Optional page-local adapter. Register its disposer with the owning v1 service. */
-export function installBackgroundScheduling({ scheduler, getAccount, subscribe }) {
+export function installBackgroundScheduling({ scheduler, getAccount, subscribe, statusOnly = false }) {
     const account = getAccount();
     if (!account || scheduling || current) throw new Error('Cannot change background scheduling');
-    const binding = { scheduler, account, owns: () => getAccount() === account };
+    const binding = { scheduler, account, statusOnly, owns: () => getAccount() === account };
     scheduling = binding;
     if (polling && watchClock.active) watch();
     const close = subscribe?.(account, () => {
@@ -514,7 +514,7 @@ export function captureBackgroundTurn(checkChat = undefined) {
     const text = last?.mes;
     const integrity = chat_metadata.integrity;
     if (!dest || !last?.is_user || !date || !integrity || typeof text !== 'string') return null;
-    const binding = scheduling;
+    const binding = scheduling?.statusOnly ? undefined : scheduling;
     const ticket = binding && (binding.preparing = Symbol());
     const epoch = pageEpoch;
     const sameLoad = captureChatSession('load');

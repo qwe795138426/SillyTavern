@@ -22,7 +22,8 @@ import { serverDirectory } from './server-directory.js';
 
 import { serverEvents, EVENT_NAMES } from './server-events.js';
 import { requestDiagnostics } from './request-diagnostics.js';
-import { generationPing, generationProtocol, recoverBackgroundJobs } from './background-generation.js';
+import { createBackgroundRuntime } from './background-runtime.js';
+import { installBackgroundRuntime, installStatusDispatch, generationPing, generationProtocol, recoverBackgroundJobs } from './background-generation.js';
 import { loadPlugins } from './plugin-loader.js';
 import {
     initUserStorage,
@@ -106,6 +107,11 @@ http.globalAgent = new http.Agent({ keepAlive: cliArgs.enableKeepAlive });
 https.globalAgent = new https.Agent({ keepAlive: cliArgs.enableKeepAlive });
 
 const app = express();
+const statusAccount = process.env.ST_ANIMA_HOSTED_ACCOUNT;
+if (statusAccount) {
+    installBackgroundRuntime(createBackgroundRuntime());
+    installStatusDispatch(app, statusAccount);
+}
 app.set('query parser', 'extended');
 app.use(helmet({
     contentSecurityPolicy: false,
@@ -274,6 +280,9 @@ app.use('/api/users', usersPublicRouter);
 // Everything below this line requires authentication
 app.use(requireLoginMiddleware);
 app.use(requestDiagnostics);
+app.get('/api/background-generation/hosting', (req, res) => {
+    res.set('Cache-Control', 'no-store').json({ active: Boolean(statusAccount && statusAccount === req.user.profile.handle && app.locals.consumeStatusDispatch) });
+});
 app.post('/api/ping', (request, response) => {
     if (request.query.extend && request.session) {
         request.session.touch = Date.now();

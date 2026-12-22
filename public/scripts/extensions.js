@@ -66,6 +66,38 @@ export async function setExtensionServicesEnabled(enabled) {
 }
 
 /** Registration starts in the existing manifest activate hook, after admission. */
+let hostingStarted = false;
+async function startHostedStatus() {
+    const owner = 'third-party/Anima-Memory-System';
+    if (hostingStarted || !activeExtensions.has(owner) || extension_settings.disabledExtensions.includes(owner)) return;
+    hostingStarted = true;
+    try {
+        const response = await fetch('/api/background-generation/hosting', { cache: 'no-store' });
+        if (!response.ok || !(await response.json()).active) return;
+        const plugin = await import('/scripts/extensions/third-party/Anima-Memory-System/index.js');
+        const { createRuntimeScheduler } = await import('./util/runtime-scheduler.js');
+        const { installBackgroundScheduling } = await import('./background-generation.js');
+        await setExtensionServicesEnabled(true);
+        const host = serviceHost;
+        for (let i = 0; i < 300 && !plugin.inspectStatusPilot(); i++) await new Promise(resolve => setTimeout(resolve, 100));
+        if (!host || serviceHost !== host || !plugin.inspectStatusPilot() || extension_settings.disabledExtensions.includes(owner)) throw Error('Unavailable');
+        const release = installBackgroundScheduling({ scheduler: createRuntimeScheduler(), getAccount: getContext().getCurrentUserHandle, statusOnly: true });
+        try {
+            if (!plugin.setStatusPilot('active')) throw Error('Unavailable');
+            const index = host.api.list().findIndex(entry => entry.owner === owner && entry.id === 'anima.status' && entry.version === 1);
+            const entry = host.diagnostics()[index];
+            if (entry?.decision !== 'pending') throw Error('Unavailable');
+            await host.manage(entry.key, 'allow');
+            if (!plugin.inspectStatusPilot()?.connected) throw Error('Unavailable');
+        } catch (error) {
+            release();
+            throw error;
+        }
+    } catch {
+        toastr.warning('Anima 自动状态托管启动未确认，请检查服务中心。');
+    }
+}
+
 export function getExtensionServices() {
     return serviceHost?.api;
 }
@@ -1864,6 +1896,7 @@ export async function loadExtensionSettings(settings, versionChanged, enableAuto
     }
 
     await activateExtensions();
+    void startHostedStatus();
     if (extension_settings.autoConnect && extension_settings.apiUrl) {
         connectToApi(extension_settings.apiUrl);
     }
