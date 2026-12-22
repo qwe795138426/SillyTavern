@@ -211,7 +211,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
         return;
     }
     const index = chat.length - 1;
-    const valid = () => owner.confirmed() && target()?.avatar === dest.avatar && target()?.file === dest.file && chat[index] === last && chat.at(-1) === last
+    const valid = (matches = owner.confirmed) => matches() && target()?.avatar === dest.avatar && target()?.file === dest.file && chat[index] === last && chat.at(-1) === last
         && !last.extra?.background_draft && (ordinary || !last.is_user) && !last.is_system && !hasChatSaveConflict() && !!getChatVersion()
         && allowed() && replyHash() === reply;
     // Registration keys are extension input. Never echo them in diagnostics or HTML toasts.
@@ -233,20 +233,30 @@ export async function processBackgroundEffects(timerOwner = undefined) {
             let started = false, startRequested = false, issued = false, closed = false, prepared = false, scheduled = false;
             const binding = scheduling;
             const trace = op === 'anima.status' && typeof handler.recover === 'function';
+            const stopRenewal = () => {
+                if (renewal !== undefined) clearInterval(renewal);
+                renewal = undefined;
+            };
             const rpc = async (action, range = undefined, detail = {}) => {
                 if (!valid()) throw new Error('Changed reply');
                 const result = await fetch(endpoint + '/effects', {
                     method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
                     body: JSON.stringify({ ...dest, op, reply, token, action, range, phase, ordinary, version: getChatVersion(), ...(trace && { trace, ...detail }) }),
                 });
-                if (!result.ok) throw new Error('Receipt unavailable');
+                if (!result.ok) {
+                    if (action === 'renew' && [400, 401, 403, 404].includes(result.status)) stopRenewal();
+                    throw new Error('Receipt unavailable');
+                }
                 const data = await result.json();
+                // A rejected renewal is definitive even if a save began during the RPC.
+                if (action === 'renew' && data.state !== 'running') stopRenewal();
                 if (typeof runtimeEvents !== 'undefined' && action !== 'renew' && !(trace && action === 'progress' && detail.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
                 if (!valid() || (data.state === 'stale' && action !== 'claim')) throw new Error('Changed reply');
                 return data;
             };
-            const current = () => !closed && epoch === pageEpoch && !pageSuspended && valid() && effects.get(op) === handler && handler.enabled()
+            const owns = matches => !closed && epoch === pageEpoch && !pageSuspended && valid(matches) && effects.get(op) === handler && handler.enabled()
                 && (!phase || (binding && binding === scheduling && binding.owns()));
+            const current = () => owns(owner.confirmed);
             const progress = async value => {
                 phase = value;
                 const expected = started ? 'running' : 'reserved';
@@ -272,10 +282,25 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 started = true;
                 if (!current()) throw new Error('Changed plugin target');
                 // Renew the receipt only. Never repeat begin(), dispatch or the provider call.
-                if (trace) renewal = setInterval(async () => {
+                if (!trace) return;
+                let renewing = false;
+                renewal = setInterval(async () => {
                     try {
-                        if (current() && (await rpc('renew')).state !== 'running') clearInterval(renewal);
-                    } catch { /* An unavailable receipt never authorizes another request. */ }
+                        // A pending save blocks the RPC, but does not lose the matching owner.
+                        if (renewal === undefined) return;
+                        if (renewing || !current()) {
+                            if (!owns(owner.matches)) stopRenewal();
+                            return;
+                        }
+                        renewing = true;
+                        // Transport failure skips this tick. Only the receipt can reject the lease.
+                        await rpc('renew').catch(() => {});
+                        renewing = false;
+                        if (!owns(owner.matches)) stopRenewal();
+                    } catch {
+                        // A broken configuration or ownership guard cannot sustain a lease.
+                        stopRenewal();
+                    }
                 }, 90000);
             };
             // User and assistant triggers can cover exactly the same paid batch.
@@ -372,7 +397,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 if (error?.message === 'Changed reply') return;
             } finally {
                 closed = true;
-                if (renewal !== undefined) clearInterval(renewal);
+                stopRenewal();
                 settled?.();
             }
         }

@@ -59,6 +59,7 @@ function client(size = 16, warn = noop) {
         async answer({ action }) {
             if (action === 'status') return { state: 'none' };
             if (action === 'claim') return { state: 'reserved', token: 'mock' };
+            if (action === 'progress' && !calls.some(req => req.action === 'start')) return { state: 'reserved' };
             return { state: action === 'done' ? 'done' : 'running' };
         },
     };
@@ -73,7 +74,7 @@ function client(size = 16, warn = noop) {
         },
         getChatVersion: () => mock.version, hasChatSaveConflict: () => false, getRequestHeaders: () => ({}),
         accountStorage: { getItem: noop }, isGenerating: () => mock.generating,
-        captureChatSession: () => () => true, syncRemoteChat: noop,
+        captureChatSession: mode => () => !mock.unloaded && (mode !== 'confirmed' || !mock.pending), syncRemoteChat: noop,
         toastr: { warning: warn, info: noop }, console: { warn }, window: { addEventListener: on },
         eventSource: { on }, event_types: { CHAT_CHANGED: 'changed', CHAT_LOADED: 'loaded' },
         document: { addEventListener: on, getElementById: id => id === 'background_generation' ? { addEventListener: noop } : null,
@@ -85,14 +86,21 @@ function client(size = 16, warn = noop) {
             return id;
         },
         clearTimeout: id => timers.delete(id),
+        setInterval(fn, interval) {
+            const id = ++stats.scheduled;
+            timers.set(id, { fn, at: now + interval, interval });
+            return id;
+        },
+        clearInterval: id => timers.delete(id),
         async fetch(url, { body }) {
             const request = JSON.parse(body);
             calls.push(request);
+            if (request.action === 'renew' && mock.renewError) return { ok: false, status: mock.renewError };
             const data = await mock.answer(request);
             return { ok: true, headers: { get: () => mock.version }, json: async () => data };
         },
     };
-    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { initBackgroundGeneration, registerBackgroundEffect, schedulePluginEffects, processBackgroundEffects, recoverAnimaStatus };`)(...Object.values(scope));
+    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { installBackgroundScheduling, initBackgroundGeneration, registerBackgroundEffect, schedulePluginEffects, processBackgroundEffects, recoverAnimaStatus };`)(...Object.values(scope));
     return { ...api, chat, chat_metadata, characters, events, calls, stats, mock, timers, document: scope.document,
         schedule: (...ops) => api.schedulePluginEffects(chat.at(-1), ops),
         async advance(ms) {
@@ -100,16 +108,43 @@ function client(size = 16, warn = noop) {
             for (;;) {
                 const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
                 if (!next || next[1].at > end) break;
-                const [id, { fn, at }] = next;
-                timers.delete(id);
+                const [id, { fn, at, interval }] = next;
                 now = at;
                 stats.wakes++;
-                await fn();
+                if (interval) {
+                    timers.get(id).at += interval;
+                    void fn(); // Browser intervals do not await an async callback.
+                } else {
+                    timers.delete(id);
+                    await fn();
+                }
                 await tick();
             }
             now = end;
         },
     };
+}
+
+async function longStatus() {
+    const c = client();
+    const provider = Promise.withResolvers();
+    const tickets = [];
+    c.mock.account = 'A';
+    c.installBackgroundScheduling({ getAccount: () => c.mock.account, scheduler: { run: (account, options, run) => run() } });
+    const unregister = c.registerBackgroundEffect(op, () => !c.mock.disabled, effect => effect.schedule(new AbortController().signal, async () => {
+        await effect.begin();
+        tickets.push(effect.dispatchTicket());
+        return provider.promise;
+    }), noop);
+    c.schedule(op);
+    const processing = c.processBackgroundEffects();
+    await tick();
+    assert.equal(tickets.length, 1);
+    assert.equal(c.timers.size, 1);
+    return { ...c, unregister, tickets, renewals: () => c.calls.filter(r => r.action === 'renew'), async finish() {
+        provider.resolve(true);
+        await processing;
+    } };
 }
 
 async function turn(size, burst) {
@@ -156,6 +191,94 @@ if (benchmark) {
     }
     for (let i = 0; i < 3; i++) console.log('idle', await idle());
 } else {
+    for (const loss of ['unregister', 'disable', 'unload', 'account', 'edit', 'pagehide']) {
+        test(`unsettled status stops renewing after ${loss}`, async () => {
+            const c = await longStatus();
+            if (loss === 'unregister') c.unregister();
+            if (loss === 'disable') c.mock.disabled = true;
+            if (loss === 'unload') c.mock.unloaded = true;
+            if (loss === 'account') c.mock.account = 'B';
+            if (loss === 'edit') c.chat[0].mes += '!';
+            if (loss === 'pagehide') {
+                c.initBackgroundGeneration();
+                c.events.pagehide();
+            }
+            await c.advance(90000);
+            assert.equal(c.timers.size, 0);
+            assert.equal(c.renewals().length, 0);
+            await c.finish();
+        });
+    }
+
+    for (const state of ['stale', 'unknown']) {
+        test(`${state} renewal stops the interval even during a pending save`, async () => {
+            const c = await longStatus();
+            const answer = c.mock.answer;
+            c.mock.answer = async req => {
+                if (req.action !== 'renew') return answer(req);
+                c.mock.pending = true;
+                return { state };
+            };
+            await c.advance(90000);
+            assert.equal(c.timers.size, 0);
+            c.mock.pending = false;
+            await c.advance(180000);
+            assert.equal(c.renewals().length, 1);
+            await c.finish();
+        });
+    }
+
+    test('an unavailable server skips a renewal but lost authorization stops the interval', async () => {
+        const c = await longStatus();
+        c.mock.renewError = 503;
+        await c.advance(90000);
+        assert.equal(c.timers.size, 1);
+        c.mock.renewError = 403;
+        await c.advance(90000);
+        assert.equal(c.timers.size, 0);
+        assert.equal(c.renewals().length, 2);
+        await c.finish();
+    });
+
+    for (const stop of ['completion', 'ownership loss']) {
+        test(`slow renewals cannot overlap or restart after ${stop}`, async () => {
+            const c = await longStatus();
+            const renewal = Promise.withResolvers();
+            const answer = c.mock.answer;
+            c.mock.answer = req => req.action === 'renew' ? renewal.promise : answer(req);
+            await c.advance(180000);
+            assert.equal(c.renewals().length, 1);
+            if (stop === 'completion') await c.finish();
+            else c.mock.unloaded = true;
+            renewal.resolve({ state: 'running' });
+            await tick();
+            assert.equal(c.timers.size, 0);
+            await c.advance(180000);
+            assert.equal(c.renewals().length, 1);
+            if (stop !== 'completion') await c.finish();
+        });
+    }
+
+    test('pending save and lost renewal ACK only skip ticks, never replay dispatch', async () => {
+        const c = await longStatus();
+        c.mock.pending = true;
+        await c.advance(180000);
+        assert.equal(c.renewals().length, 0);
+        c.mock.pending = false;
+        const answer = c.mock.answer;
+        c.mock.answer = async req => {
+            if (req.action === 'renew' && c.renewals().length === 1) throw Error('offline');
+            return answer(req);
+        };
+        await c.advance(270000);
+        assert.equal(c.renewals().length, 3);
+        assert.ok(c.renewals().every(req => req.token === c.tickets[0].token));
+        await c.finish();
+        assert.equal(c.timers.size, 0);
+        assert.equal(c.tickets.length, 1);
+        assert.deepEqual(c.calls.map(r => r.action), ['claim', 'progress', 'start', 'renew', 'renew', 'renew', 'done']);
+    });
+
     test('burst uses one timer and one browser hash, preserving the exact wire digest and one commit', async () => {
         const result = await turn(1024, 20);
         assert.equal(result.hashes, 1);

@@ -258,7 +258,19 @@ export function updateEffect(user, file, version, body, observeLease = undefined
                 ...(op === 'anima.status' && body.trace === true && { traced: true, stage: 'provider', queuedAt: task.queuedAt ?? now, dispatched: true, legacy: !task.stage }) });
         }
         if (task.state === 'running') {
-            if (now - task.time >= runningTimeout) return change(finish(task, 'unknown', task.stage, now));
+            const expired = now - task.time >= runningTimeout;
+            if (op === 'anima.status' && task.traced && task.checkpoint === undefined && task.stage !== 'restore') {
+                // A suspended tab can deliver telemetry before the validated result. Neither
+                // extend nor consume the expired ticket until checkpoint or settlement.
+                if (expired && (action === 'progress' || action === 'renew')) return { state: 'unknown' };
+                if (action === 'checkpoint') {
+                    const key = checkpoint(target, version, reply, body.data, now);
+                    const staged = { ...task, checkpoint: key, stage: 'commit' };
+                    if (!expired) return change(staged);
+                    if (key) return change(finish(staged, 'unknown', staged.stage, now));
+                }
+            }
+            if (expired) return change(finish(task, 'unknown', task.stage, now));
             // The original owner may extend a live status lease, never resurrect an expired one.
             if (action === 'renew' && op === 'anima.status' && task.traced && task.stage !== 'restore') {
                 return change({ ...task, startedAt: task.startedAt ?? task.time, time: now });
@@ -266,17 +278,14 @@ export function updateEffect(user, file, version, body, observeLease = undefined
             if (action === 'dispatch' && fromProxy && op === 'anima.status' && task.stage === 'provider' && !task.sent && !task.legacy) {
                 return change({ ...task, sent: true });
             }
-            if (op === 'anima.status' && task.traced && action === 'checkpoint' && !task.checkpoint && task.stage !== 'restore') {
-                const key = checkpoint(target, version, reply, body.data, now);
-                return change({ ...task, checkpoint: key, stage: 'commit' });
-            }
             if (op === 'anima.status' && task.traced && action === 'progress' && statusStages.has(body.phase)) {
                 const next = { ...task, stage: body.phase };
                 if (body.phase === 'first') next.firstMs ??= Math.max(0, now - (task.startedAt ?? task.time));
                 if (Number.isInteger(body.httpStatus) && body.httpStatus >= 400 && body.httpStatus <= 599) next.httpStatus = body.httpStatus;
                 if (body.phase === 'written') {
                     discard(task.checkpoint);
-                    delete next.checkpoint;
+                    // Keep the slot consumed even if later progress changes the stage.
+                    next.checkpoint = null;
                 }
                 return change(next);
             }

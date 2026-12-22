@@ -300,7 +300,7 @@ async function browser(mode, json, holdSave, memory) {
             if (chat.at(-1).variables?.anima_data !== undefined) throw Error('unconfirmed status');
             if (await host.saveChatConditional() === false || !host.captureChatSession('confirmed')()) throw Error('partial settings save');
             await bg.processBackgroundEffects();
-            if (mode === 'restore-partial') {
+            if (mode === 'restore-partial' || mode === 'expired-partial') {
                 if (chat.at(-1).variables?.anima_data !== undefined) throw Error('fault did not prevent commit');
                 const { tasks } = await (await fetch('/api/background-generation/tasks', {
                     method: 'POST', headers: host.getRequestHeaders(), body: JSON.stringify({ action: 'list', page: 0 }),
@@ -489,7 +489,7 @@ const memoryCases = ['storage', 'swipe', 'swipe-guard'];
 const cases = ['user-tail', 'recovered', 'online', 'progress', 'edited', 'disabled', 'threshold', 'tabs', 'partial', 'cas',
     'ack-stream', 'ack-json', 'ack-progress', 'ack-partial', 'ack-disabled', 'ack-threshold', 'ack-edit', 'ack-switch', 'ack-other', 'ack-missing',
     'ack-mismatch', 'ack-content', 'ack-meta', 'ack-candidate', 'ack-inflight'];
-if (!memory) cases.push('restore-partial');
+if (!memory) cases.push('restore-partial', 'expired-partial');
 if (memory) cases.push(...memoryCases);
 for (const mode of cases) test(`stream ${mode} through real host, ${suite}, HTTP and disk`, { skip: !process.env.ST_STREAM_BROWSER, timeout: 40000 }, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-stream-'));
@@ -592,6 +592,14 @@ for (const mode of cases) test(`stream ${mode} through real host, ${suite}, HTTP
     const actions = [];
     let staged = false;
     app.post('/api/background-generation/effects', (req, res, next) => {
+        if (mode === 'expired-partial' && req.body.op === 'anima.status' && req.body.action === 'progress' && req.body.phase === 'parsed') {
+            // Simulate the tab returning after five minutes without a successful heartbeat.
+            const directory = path.join(root, '.background-effects');
+            const receiptFile = path.join(directory, fs.readdirSync(directory).find(name => name.endsWith('.json')));
+            const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+            receipt.tasks['anima.status'].time -= 301000;
+            fs.writeFileSync(receiptFile, JSON.stringify(receipt));
+        }
         if (mode === 'restore-partial' && req.body.op === 'anima.status') {
             if (req.body.action === 'checkpoint') staged = true;
             if (staged && req.body.action === 'check') {
