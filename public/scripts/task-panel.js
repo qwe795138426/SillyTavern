@@ -66,7 +66,7 @@ function taskRow(task, cancel, review, recover) {
     if (task.plugins.length) {
         const source = task.ordinary ? '普通回复' : '后台回复';
         row.append(element('div', `${source}插件${task.historical ? '（历史记录）' : ''}`));
-        for (const { op, state, reason, elapsed, attempts, cancelledBy, lastStage, firstMs, httpStatus, recoverUntil, expired } of task.plugins) {
+        for (const { op, state, reason, elapsed, attempts, cancelledBy, lastStage, firstMs, httpStatus, recoverUntil, expired, needsValidation } of task.plugins) {
             const parts = [operations[op], lastStage ? states[state] : stages[reason] ?? states[state]];
             if (lastStage && stages[lastStage] && lastStage !== 'done') parts.push(stages[lastStage]);
             if (expired) parts.push('确认期限已过');
@@ -76,7 +76,7 @@ function taskRow(task, cancel, review, recover) {
             if (cancellations[cancelledBy]) parts.push(`取消来源 ${cancellations[cancelledBy]}`);
             row.append(element('div', parts.join(' · ')));
             if (recoverUntil > Date.now() && op === 'anima.status' && !task.historical) {
-                row.append(button('恢复已校验状态（不调用模型）', () => recover(task)));
+                row.append(button(needsValidation ? '校验并恢复关页结果（不调用模型）' : '恢复已校验状态（不调用模型）', () => recover(task)));
                 row.append(element('small', '请先打开原聊天，有效至 ' + new Date(recoverUntil).toLocaleTimeString()));
             }
         }
@@ -143,6 +143,11 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     const reload = button('刷新', () => refresh());
     controls.append(element('h3', '任务管理'), reload, previous, index, next, button('关闭', () => dialog.close()));
     body.append(controls, element('small', '每个聊天仅显示最近的生成与插件记录。取消无法保证停止供应商计费。试点计时含排队，次数按开始回执统计。同进程 CPU 和内存无法精确分摊。'), notice, list);
+    const requests = element('details');
+    const log = element('pre');
+    log.style.whiteSpace = 'pre-wrap';
+    requests.append(element('summary', '服务器请求诊断（最近 30 分钟，最多 32 条）'), log);
+    body.append(requests);
     if (bus) {
         const details = element('details');
         const info = element('pre');
@@ -187,7 +192,7 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     }
     let restoring = false;
     async function recover(task) {
-        if (restoring || controller || !clock.active || !window.confirm('仅将已校验状态写回当前聊天，不会调用模型。继续？')) return;
+        if (restoring || controller || !clock.active || !window.confirm('确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。')) return;
         restoring = true;
         try {
             const { recoverAnimaStatus } = await import('./background-generation.js');
@@ -226,6 +231,12 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
             const result = bus ? await bus.call('st.server', 'tasks', { page: target }, { signal })
                 : await request({ action: 'list', page: target }, signal);
             if (!current()) return;
+            const labels = { status: 'Anima 状态', summary: 'Anima 总结', aux: '辅助接口', retrieval: 'Anima 检索', generation: '酒馆生成', embedding: '向量', rerank: '重排', upstream: '上游' };
+            log.textContent = (result.requests ?? []).map(item => {
+                const status = item.closed ? '连接已断开' : item.code ? 'HTTP ' + item.code : '等待响应';
+                const steps = item.steps.map(step => [labels[step.stage], step.code || '连接异常', step.elapsed + 'ms'].join(' '));
+                return [new Date(item.start).toLocaleTimeString(), '#' + item.id, labels[item.kind], status, (item.elapsed ?? Date.now() - item.start) + 'ms', ...steps].join(' · ');
+            }).join('\n') || '暂无记录';
             const focusedKey = list.contains(document.activeElement) && document.activeElement.value;
             list.replaceChildren(...result.tasks.map(task => taskRow(task, cancel, review, recover)));
             if (target !== page) list.scrollTop = 0;

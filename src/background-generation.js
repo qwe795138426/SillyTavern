@@ -6,6 +6,7 @@ import path from 'node:path';
 import sanitize from 'sanitize-filename';
 import express from 'express';
 import { cancelTask, listTasks } from './background-tasks.js';
+import { recentRequests } from './request-diagnostics.js';
 import { updateEffect } from './background-effects.js';
 import { checkpointJob, confirmHordeResult, confirmReview, hordeReceipt, jobStatus, markDispatched, readJob, reconcileJobs, reviewKey, trackJob } from './background-jobs.js';
 import { effectInput } from '../public/scripts/util/background-effect-input.js';
@@ -91,12 +92,39 @@ export function installBackgroundRuntime(next) {
 export function installStatusDispatch(app) {
     if (!runtime || app.locals.consumeStatusDispatch) throw new Error('Status pilot unavailable');
     const binding = runtime;
-    const consume = (user, ticket) => {
+    const consume = (user, ticket, hosted = false) => {
         if (runtime !== binding || binding.paused || generationPaused() || !ticket) return false;
         const file = target(user, ticket);
         if (!file) return false;
         const body = { ...ticket, op: 'anima.status', action: 'dispatch' };
-        return updateEffect(user, file, chatFileVersion(file), body, binding.observeLease, true).state === 'running';
+        const transition = (action, data) => updateEffect(user, file, chatFileVersion(file), { ...body, action, data }, binding.observeLease, true);
+        if (transition('dispatch').state !== 'running') return false;
+        if (!hosted) return true;
+        openGenerationRequests++;
+        let finished = false;
+        const heartbeat = setInterval(() => {
+            try {
+                if (transition('renew').state !== 'running') clearInterval(heartbeat);
+            } catch { /* Never replay a failed dispatch. */ }
+        }, 90000).unref();
+        return (buffer, streaming) => {
+            if (finished) return;
+            finished = true;
+            clearInterval(heartbeat);
+            openGenerationRequests--;
+            if (!buffer) return;
+            // Only a complete, structured delta may enter the manual validation path.
+            try {
+                const text = decodeBackgroundReply(buffer, streaming ? 'openai' : '');
+                const delta = JSON.parse(text);
+                if (!delta?.updates || Array.isArray(delta.updates) || typeof delta.updates !== 'object') return;
+                JSON.parse(text, (key, value) => {
+                    if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error('Invalid key');
+                    return value;
+                });
+                transition('detached', { updates: delta.updates });
+            } catch { /* Truncated, stale or unrecognized responses stay unconfirmed. */ }
+        };
     };
     app.locals.consumeStatusDispatch = consume;
     return () => {
@@ -414,7 +442,10 @@ backgroundRouter.post('/tasks', async (req, res) => {
     }
     if (action !== 'list' || !Number.isSafeInteger(page) || page < 0) return res.sendStatus(400);
     try {
-        return res.json(await listTasks(req.user, jobs, target, chatFileVersion, page));
+        const result = await listTasks(req.user, jobs, target, chatFileVersion, page);
+        const requests = recentRequests(req.user);
+        if (requests.length) result.requests = requests;
+        return res.json(result);
     } catch {
         return res.sendStatus(503);
     }

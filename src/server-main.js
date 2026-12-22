@@ -21,6 +21,7 @@ import './fetch-patch.js';
 import { serverDirectory } from './server-directory.js';
 
 import { serverEvents, EVENT_NAMES } from './server-events.js';
+import { requestDiagnostics } from './request-diagnostics.js';
 import { generationPing, generationProtocol, recoverBackgroundJobs } from './background-generation.js';
 import { loadPlugins } from './plugin-loader.js';
 import {
@@ -272,6 +273,7 @@ app.use('/api/users', usersPublicRouter);
 
 // Everything below this line requires authentication
 app.use(requireLoginMiddleware);
+app.use(requestDiagnostics);
 app.post('/api/ping', (request, response) => {
     if (request.query.extend && request.session) {
         request.session.touch = Date.now();

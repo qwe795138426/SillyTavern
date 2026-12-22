@@ -184,11 +184,15 @@ async function serviceProbe() {
     check(Array.isArray((await bus.call('st.server', 'tasks', { page: 0 })).tasks), 'host bus tasks');
     document.getElementById('option_tasks').click();
     const panel = document.getElementById('task_panel');
-    const diagnostics = panel.querySelector('details');
+    const diagnostics = [...panel.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent.includes('本页运行时诊断'));
+    const server = [...panel.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent.includes('服务器请求诊断'));
+    check(diagnostics && server, 'both diagnostic sections');
     diagnostics.open = true;
     for (let i = 0; i < 100 && !diagnostics.innerText.includes('模型接口'); i++) await new Promise(resolve => setTimeout(resolve, 30));
     check(diagnostics.innerText.includes('模型接口 200') && diagnostics.innerText.includes('保存 confirmed'), 'bus events');
     check(!/Synthetic|background_id|csrf|answer|chat_metadata/i.test(diagnostics.innerText), 'redacted events');
+    for (let i = 0; i < 100 && !server.textContent.includes('酒馆生成'); i++) await new Promise(resolve => setTimeout(resolve, 30));
+    check(server.textContent.includes('酒馆生成') && !/Synthetic|csrf|answer|chat_metadata/i.test(server.textContent), 'redacted server trace');
     panel.close();
     const button = name => document.querySelector(`[data-action="${name}"]`);
     const dialog = () => document.querySelector('#runtime_services');
@@ -444,6 +448,66 @@ export async function browserTest(base, api, calls) {
             assert.deepEqual({ value: meta.variables.audit, world: meta.world_info, integrity: meta.integrity }, expected);
             assert.deepEqual(stored.slice(1).map(row => row.mes), [...disk, 'audit question', 'answer']);
             console.log('Metadata audit unset -> 73 -> 73, world audit-book, integrity unchanged, disk matched');
+            const render = await run(`(async () => {
+                const host = await import('/script.js');
+                const row = [...document.querySelectorAll('#chat > .mes[mesid]')].find(el => Number(el.getAttribute('mesid')) === host.chat.length - 1);
+                if (!row) throw Error('missing active row ' + host.chat.length);
+                const body = row.querySelector('.mes_text');
+                const id = Number(row.getAttribute('mesid'));
+                const replace = text => {
+                    const pre = document.createElement('pre');
+                    const code = document.createElement('code');
+                    code.textContent = '<html><body>' + text + '</body></html>';
+                    pre.append(code);
+                    body.replaceChildren(pre);
+                };
+                const wait = async () => {
+                    for (let i = 0; i < 60 && !body.querySelector('iframe'); i++) await new Promise(resolve => setTimeout(resolve, 25));
+                    return body.querySelector('iframe');
+                };
+                const batch = document.createDocumentFragment();
+                for (let i = 0; i < 500; i++) {
+                    const mes = document.createElement('div');
+                    mes.className = 'mes';
+                    mes.setAttribute('mesid', String(host.chat.length));
+                    mes.innerHTML = '<div class="mes_text">text</div>';
+                    batch.append(mes);
+                    host.chat.push({ mes: 'text', is_user: false, name: 'Synthetic' });
+                }
+                document.querySelector('#chat').append(batch);
+                const times = [];
+                let scans = 0;
+                const find = $.fn.find;
+                $.fn.find = function(selector, ...args) {
+                    if (selector === 'pre') scans += this.length;
+                    return find.call(this, selector, ...args);
+                };
+                try {
+                    for (let i = 0; i < 35; i++) {
+                        const start = performance.now();
+                        await host.eventSource.emit('TH_REQUEST_RENDER_MESSAGE', host.chat.length - 1);
+                        if (i >= 5) times.push(performance.now() - start);
+                    }
+                } finally { $.fn.find = find; }
+                times.sort((a,b) => a-b);
+                const bench = { scans, median: times[15], p95: times[28] };
+                const fence = String.fromCharCode(96).repeat(3);
+                host.chat[id].mes = fence + 'html\\n<html><body>initial</body></html>\\n' + fence;
+                replace('initial');
+                await host.eventSource.emit(host.event_types.CHARACTER_MESSAGE_RENDERED, id);
+                const original = await wait();
+                if (!original) throw Error('no initial frame ' + JSON.stringify({id, length: host.chat.length, attached: body.isConnected, pre:body.querySelectorAll('pre').length,wrapped:body.querySelectorAll('.TH-render').length, frames:document.querySelectorAll('#chat iframe').length}));
+                replace('intermediate');
+                replace('final');
+                const frame = await wait();
+                if (!frame || frame === original) throw Error('lost nested render');
+                await new Promise(resolve => setTimeout(resolve, 300));
+                if (body.querySelectorAll('iframe').length !== 1 || frame !== body.querySelector('iframe')) throw Error('duplicate frame');
+                return { recovered: true, bench };
+            })()`);
+            console.log('TavernHelper rendering', render);
+            assert.equal(render.recovered, true);
+            assert.equal(render.bench.scans, 35);
         }
     });
 }

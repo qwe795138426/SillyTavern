@@ -440,7 +440,7 @@ export async function recoverAnimaStatus(task) {
         const result = await rpc('recover');
         if (result.state !== 'running' || !result.token || !result.data || !current()) return false;
         token = result.token;
-        const ok = await handler.recover({ last, index: chat.length - 1, current,
+        const ok = await handler.recover({ last, index: chat.length - 1, current, needsValidation: result.needsValidation === true,
             async check() {
                 if ((await rpc('check')).state !== 'running' || !current()) throw Error('Status recovery expired');
             },

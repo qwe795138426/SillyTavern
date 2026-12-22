@@ -12,7 +12,7 @@ function discard(key) {
     clearTimeout(candidates.get(key)?.timer);
     candidates.delete(key);
 }
-function checkpoint(target, version, reply, data, now) {
+function checkpoint(target, version, reply, data, now, detached = false) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return;
     const json = JSON.stringify(data);
     if (Buffer.byteLength(json) > 256 * 1024) return;
@@ -20,7 +20,7 @@ function checkpoint(target, version, reply, data, now) {
     const key = randomUUID();
     const timer = setTimeout(() => discard(key), retention);
     timer.unref();
-    candidates.set(key, { target, version, reply, json, expires: now + retention, timer });
+    candidates.set(key, { target, version, reply, json, detached, expires: now + retention, timer });
     return key;
 }
 const statusStages = new Set(['first', 'received', 'parsed', 'invalid', 'commit', 'network', 'timeout', 'http', 'empty', 'format', 'cancelled', 'save', 'written', 'worldbook', 'unchanged', 'restore']);
@@ -123,6 +123,7 @@ export function describeEffects(receipt, version) {
             const saved = candidates.get(task?.checkpoint);
             if (op === 'anima.status' && state === 'unknown' && !stale && saved && saved.expires > now && saved.version === version && saved.reply === receipt.reply) {
                 item.recoverUntil = saved.expires;
+                if (saved.detached) item.needsValidation = true;
             }
             result.push(item);
         }
@@ -240,7 +241,7 @@ export function updateEffect(user, file, version, body, observeLease = undefined
                 (t.state === 'reserved' && t.until > now) || (t.state === 'running' && t.time + runningTimeout > now))) return { state: 'unavailable' };
             const next = { ...task, state: 'running', stage: 'restore', time: now, token: randomUUID(), endedAt: undefined, sent: true };
             change(next);
-            return { state: 'running', token: next.token, data: JSON.parse(saved.json) };
+            return { state: 'running', token: next.token, data: JSON.parse(saved.json), ...(saved.detached && { needsValidation: true }) };
         }
         if (!token || task?.token !== token) return { state: 'stale' };
         if (task.state === 'reserved') {
@@ -263,6 +264,10 @@ export function updateEffect(user, file, version, body, observeLease = undefined
                 // A suspended tab can deliver telemetry before the validated result. Neither
                 // extend nor consume the expired ticket until checkpoint or settlement.
                 if (expired && (action === 'progress' || action === 'renew')) return { state: 'unknown' };
+                if (action === 'detached' && fromProxy && task.sent && !task.legacy && task.stage === 'provider') {
+                    const key = checkpoint(target, version, reply, body.data, now, true);
+                    return change(finish({ ...task, checkpoint: key }, 'unknown', key ? 'received' : 'format', now));
+                }
                 if (action === 'checkpoint') {
                     const key = checkpoint(target, version, reply, body.data, now);
                     const staged = { ...task, checkpoint: key, stage: 'commit' };
