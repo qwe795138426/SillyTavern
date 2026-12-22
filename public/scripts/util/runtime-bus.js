@@ -8,7 +8,41 @@ function copy(value) {
     return JSON.parse(text);
 }
 
+// Synchronous companion to the async bus. Only the primitive input determines
+// the result; no callbacks, mutable results or lookups by chat/message id.
+function createTextCompute() {
+    const minLength = 1024, maxLength = 65536;
+    const slots = [];
+    let revoked = false;
+    function clear() {
+        slots.length = 0;
+    }
+    function lower(text) {
+        if (typeof text !== 'string') throw failure('INVALID_BODY');
+        if (revoked || text.length < minLength || text.length > maxLength) return text.toLowerCase();
+        for (const slot of slots) {
+            if (slot.text === text) return slot.result;
+        }
+        const result = text.toLowerCase();
+        if (!revoked && result.length <= maxLength) {
+            if (!slots.length) queueMicrotask(clear);
+            // Alternating scan depths are common; don't retain a book's worth of variants.
+            if (slots.length === 2) slots.shift();
+            slots.push({ text, result });
+        }
+        return result;
+    }
+    return {
+        api: Object.freeze({ version: 1, lower }),
+        revoke() {
+            revoked = true;
+            clear();
+        },
+    };
+}
+
 export function createRuntimeBus() {
+    let compute = createTextCompute();
     const names = new Map(), listeners = new Set(), pending = new Map(), trace = [];
     let serial = 0, active = 0, dropped = 0, faults = 0;
     function publish(name, member, body, version = 1) {
@@ -129,6 +163,7 @@ export function createRuntimeBus() {
         }
     }
     const api = Object.freeze({ version: 1, call, subscribe,
+        get compute() { return compute.api; },
         expose(name, ...args) {
             if (typeof name !== 'string' || name.startsWith('st.')) throw failure('RESERVED');
             return expose(name, ...args);
@@ -137,7 +172,10 @@ export function createRuntimeBus() {
         diagnostics: () => ({ active, pending: pending.size, subscriptions: listeners.size, dropped, faults, trace: structuredClone(trace) }),
     });
     expose('st.bus', 1, { list: api.list, diagnostics: api.diagnostics }, { signals: ['ownerChanged'] });
-    return { api, expose };
+    return { api, expose, resetCompute() {
+        compute.revoke();
+        compute = createTextCompute();
+    } };
 }
 
 export const pageBus = createRuntimeBus();

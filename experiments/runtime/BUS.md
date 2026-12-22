@@ -46,3 +46,30 @@ lifetime.abort();
 切换前两次维护检查均为零请求、零后台作业。切换后首页、总线脚本、任务查询、Anima-RAG 列表和协议检查通过。聊天和回执共五份文件与备份逐字节一致。
 
 隔离测试使用合成账号和模拟上游。`node --test tests/runtime-bus.test.mjs` 验证服务发现、复制、超时、撤销、队列和脱敏。`bash experiments/runtime/generation-routes.sh --plugins` 验证 Chrome 在 APP_READY 后可以查询服务、打开任务面板并看到模型和保存记录。默认脚本用 Node。另在临时沙盒用 Bun 启动后端并启用 Anima-RAG，验证四插件、工具、流式响应和 11 组适配器。未调用真实模型或复发历史请求。
+
+## 同页只读计算 v1：世界书小写原文
+
+`SillyTavern.getContext().bus` v1 可选提供冻结的 `compute` v1。`compute.lower(text)` 只接受原始字符串，对应 JS `text.toLowerCase()`，不做本地化、正规化或宏替换。结果为不可变字符串。它是同步本地函数，不是 `bus.call` 方法：无需异步挂起扫描、复制 JSON、解析扩展服务或申请新权限。没有自定义处理器、结果枚举、命中日志或计费操作。不改变服务开关、生成路径、候选校验、legacy/active、超时及未知结果禁止重放的约定。
+
+- 每个页面总线仅两个 FIFO 槽；源文 1,024–65,536 个 UTF-16 单元且结果不超过 65,536 才存。覆盖第三种文本时淘汰最早插入项。原文逐字相同才复用；不是按用户、楼层、深度或哈希命中。已在队列中的其他微任务可能先运行，不能假定一次生成独占缓存。首个插入排入清空微任务，即使调用者随后抛错也清理；不等待生成、网络或计时器。`CHAT_CHANGED` 同步重置，旧句柄只直接计算，换页创建独立实例。没有跨页共享或持久化。
+- 宿主 `WorldInfoBuffer.matchKeys` 和模板 `selectActivatedEntries` 的 `matchKeys` 只在本地单槽未命中、非正则且不区分大小写时使用。模板按次查版本，缺失、异常或非字符串结果时走本地小写。原有关键词、全词、分组与激活逻辑不共享。不能把分隔符不同的聊天或异步分开的选择算作同一输入。
+
+从 host 执行，需 [扫描实验](SCAN-BASELINE.md) 所列工作树的宿主、同级 ST-Prompt-Template 源码、宿主 lodash 和 Node 26.15.1；不需要 RAG、Git 历史或旧快照。最后一条额外构建命令才需要模板构建依赖：
+
+```sh
+export TMPDIR="$(realpath ../scratch)" npm_config_offline=true
+node --test experiments/runtime/shared-compute.test.mjs
+node experiments/runtime/shared-compute-bench.mjs
+npm --prefix ../ST-Prompt-Template run build
+```
+
+`scan-fixture.mjs` 提取工作树实际宿主类和模板选择/评分函数；上下文只返回总线，宏替换和排序为桩。独立组不提供能力（仍保留前缀及两端本地小写复用），共享组用真实总线；测试分别断言相同长输入跨两端原生小写为 2 次、1 次；每对调用后让清空微任务执行。预热 3 次、交替先后采样 9 次，每轮核对返回值汇总。原始毫秒数组按 `[独立, 共享]` 输出，本轮见 `test-results/t3/bench-final.log`、`tests-final.log` 和 `commands.log`。
+
+| 合成批次 | 中位 ms 独立 → 共享 |
+| --- | ---: |
+| 宿主扫描值直接作模板输入，40 对，原生小写每对 2 → 1 次 | 23.13 → 12.65 |
+| 同两条消息，模板自行以双换行拼接，40 对 | 23.04 → 22.95 |
+| 短文本，40 对 | 0.098 → 0.112 |
+| 仅宿主，深度 2/3 交替，2,000 条评分，原生长文本小写 2 次 | 382.44 → 42.06 |
+
+长消息各 14,000 字符。第一行刻意使用完全相同的扫描值，不代表实际生成必有交叠；第二、三行无明显收益。以上均非浏览器或整轮生成计时，未测完整上下文构造与真实使用中的命中率。

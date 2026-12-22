@@ -18,6 +18,7 @@ import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandE
 import { commonEnumProviders, enumIcons } from './slash-commands/SlashCommandCommonEnumsProvider.js';
 import { SlashCommandClosure } from './slash-commands/SlashCommandClosure.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
+import { pageBus } from './util/runtime-bus.js';
 import { StructuredCloneMap } from './util/StructuredCloneMap.js';
 import { renderTemplateAsync } from './templates.js';
 import { t } from './i18n.js';
@@ -271,16 +272,15 @@ class WorldInfoBuffer {
         }
     }
 
-    /**
-     * Gets a string that respects the case sensitivity setting
-     * @param {string} str The string to transform
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {string} The transformed string
-    */
-    #transformString(str, entry) {
-        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
-        return caseSensitive ? str : str.toLowerCase();
-    }
+    // Only the trimmed chat messages are fixed for this buffer. Reuse one
+    // depth slice, then append the entry and scan-specific sources each time.
+    #chatDepth = 0;
+    #chatPrefix = '';
+
+    // Many keys and entries scan identical text. Keep only the last pair so
+    // changes in depth, injections or recursion need no explicit invalidation.
+    #lastHaystack = '';
+    #lowerHaystack = '';
 
     /**
      * Gets all messages up to the given depth + recursion buffer.
@@ -306,7 +306,11 @@ class WorldInfoBuffer {
 
         const MATCHER = '\x01';
         const JOINER = '\n' + MATCHER;
-        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
+        if (depth !== this.#chatDepth) {
+            this.#chatPrefix = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
+            this.#chatDepth = typeof depth === 'number' ? depth : 0;
+        }
+        let result = this.#chatPrefix;
 
         if (entry.matchPersonaDescription && this.#globalScanData.personaDescription) {
             result += JOINER + this.#globalScanData.personaDescription;
@@ -354,8 +358,17 @@ class WorldInfoBuffer {
         }
 
         // Otherwise we do normal matching of plaintext with the chosen entry settings
-        haystack = this.#transformString(haystack, entry);
-        const transformedString = this.#transformString(needle, entry);
+        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
+        if (!caseSensitive) {
+            if (haystack !== this.#lastHaystack) {
+                const compute = pageBus.api.version === 1 ? pageBus.api.compute : undefined;
+                this.#lowerHaystack = typeof haystack === 'string' && compute?.version === 1 && typeof compute.lower === 'function'
+                    ? compute.lower(haystack) : haystack.toLowerCase();
+                this.#lastHaystack = haystack;
+            }
+            haystack = this.#lowerHaystack;
+        }
+        const transformedString = caseSensitive ? needle : needle.toLowerCase();
         const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
 
         if (matchWholeWords) {
@@ -1025,6 +1038,7 @@ export function setWorldInfoSettings(settings, data) {
     $('#world_editor_select').trigger('change');
 
     eventSource.on(event_types.CHAT_CHANGED, async () => {
+        pageBus.resetCompute?.();
         const hasWorldInfo = !!chat_metadata[METADATA_KEY] && world_names.includes(chat_metadata[METADATA_KEY]);
         $('.chat_lorebook_button').toggleClass('world_set', hasWorldInfo);
         // Pre-cache the world info data for the chat for quicker first prompt generation

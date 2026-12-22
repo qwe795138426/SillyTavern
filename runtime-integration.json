@@ -17,7 +17,7 @@
     {
       "repository": "https://github.com/qwe795138426/anima-rag",
       "branch": "maintenance/integration",
-      "commit": "418b8910d5743d9a1fd189ff0cf44e315ff5cf9b"
+      "commit": "b17b3d696462c9b9a7185f35c1ad87d607a5a380"
     },
     {
       "repository": "https://github.com/qwe795138426/Anima-Memory-System",
@@ -32,7 +32,7 @@
     {
       "repository": "https://github.com/qwe795138426/ST-Prompt-Template",
       "branch": "maintenance/integration",
-      "commit": "d6ecead6d88c61c5537e4b1ca4ae8c6d9241acd3"
+      "commit": "190fc4ff1121387d94890c7af499b32c7e98f4ad"
     },
     {
       "repository": "https://github.com/qwe795138426/advanced-preset",
