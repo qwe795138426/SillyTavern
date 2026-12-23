@@ -187,7 +187,7 @@ test('a key echoed by a failing upstream never reaches the client or the log, st
     const spies = ['warn', 'error', 'info', 'debug', 'log'].map(level => jest.spyOn(console, level).mockImplementation((...args) => { logged.push(args.map(arg => typeof arg === 'string' ? arg : JSON.stringify(arg)).join(' ')); }));
     try {
         for (const stream of [true, false]) {
-            upstream.mockResolvedValue({ ok: false, status: 401, statusText: 'Unauthorized', text: async () => echoed, json: async () => ({ error: { message: echoed } }) });
+            upstream.mockResolvedValue(new Response(echoed, { status: 401, statusText: 'Unauthorized' }));
             const text = await (await post('/chat/generate', { ...body, stream })).text();
             expect(text).not.toContain('synthetic-selected');
             // Only the streaming path passes the upstream text on; the other one answers with the status text.
@@ -200,5 +200,7 @@ test('a key echoed by a failing upstream never reaches the client or the log, st
         for (const spy of spies) spy.mockRestore();
     }
     expect(logged.join('\n')).not.toContain('synthetic-selected');
-    expect(logged.join('\n')).toContain('[redacted key]');
+    // Logs retain the transport status only, not even the redacted provider body.
+    expect(logged.join('\n')).toContain('Provider returned HTTP 401');
+    expect(logged.join('\n')).not.toMatch(/Incorrect API key provided|Check your key|provider\.test/);
 });

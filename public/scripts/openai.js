@@ -34,7 +34,7 @@ import {
     system_message_types,
     this_chid,
 } from '../script.js';
-import { captureRuntimeScope, reportRuntimeError, suppressChatCompletionNotice } from './runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError, suppressChatCompletionNotice, providerReason, readErrorBody } from './runtime-errors.js';
 import { getGroupNames, selected_group } from './group-chats.js';
 
 import {
@@ -3176,9 +3176,9 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ba
     let response, guardReason, preflight;
     function isError(data) {
         // Some other protocols use top-level message objects for normal stream events.
-        return data?.error || data?.quota_error || data?.type === 'error' || (vertex && (data?.message || data?.detail));
+        return data?.error || data?.quota_error || data?.type === 'error' || (vertex && !data?.candidates?.length && !data?.choices?.length && (data?.message || data?.detail));
     }
-    function failure(reason, cause = undefined) {
+    function failure(reason, cause = undefined, provider = undefined) {
         if (signal.aborted) return signal.reason;
         const error = cause ?? new Error();
         if (!ownsScope()) {
@@ -3188,7 +3188,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ba
         const refused = reason === 'maintenance' || reason === 'protocol';
         const item = reportRuntimeError({
             component: 'generation', stage: preflight ? 'check' : response ? 'response' : 'dispatch',
-            reason, outcome: preflight ? 'not_sent' : refused ? 'rejected' : 'unknown', response, vertex, chatCompletion: true, error,
+            reason, outcome: preflight ? 'not_sent' : refused ? 'rejected' : 'unknown', response, vertex, chatCompletion: true, error, provider,
         });
         const text = item?.text ?? t`API returned an error`;
         if (cause === undefined) error.message = text;
@@ -3220,27 +3220,33 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ba
 
     if (!response.ok) {
         const refusal = guardReason === 'maintenance' || guardReason === 'protocol';
-        throw failure(refusal ? guardReason : 'http');
+        const body = await readErrorBody(response.body, signal);
+        const provider = vertex && !response.headers.has('X-ST-Provider-Status') ? providerReason(body) : undefined;
+        throw failure(refusal ? guardReason : 'http', undefined, provider);
     }
     if (guardReason === 'unknown') throw failure('unknown');
     if (stream) {
         return async function* () {
+            let provider;
             try {
-                yield* streamData();
+                yield* streamData(evidence => { provider = evidence; });
             } catch (error) {
-                failure(error instanceof SyntaxError ? 'format' : 'failed', error);
+                failure(error instanceof SyntaxError ? 'format' : 'failed', error, provider);
                 throw error;
             }
         };
 
-        async function* streamData() {
+        async function* streamData(onProviderError) {
             let text = '';
             const swipes = [];
             const toolCalls = [];
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            for await (const rawData of readEventSource(response.body, generate_data.chat_completion_source)) {
+            for await (const rawData of readEventSource(response.body, generate_data.chat_completion_source, undefined, onProviderError)) {
                 const parsed = JSON.parse(rawData);
-                if (isError(parsed)) throw new Error('Chat completion stream error');
+                if (isError(parsed)) {
+                    onProviderError(providerReason(rawData));
+                    throw new Error('Chat completion stream error');
+                }
 
                 const index = parsed?.choices?.[0]?.index ?? parsed?.candidates?.[0]?.index;
                 if (index !== undefined && index !== 0) {

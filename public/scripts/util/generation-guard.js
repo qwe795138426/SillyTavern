@@ -1,3 +1,5 @@
+import { readErrorBody } from './provider-reason.js';
+
 // Trusted same-page plugins can use fetch directly. Check just these local
 // routes, including when an old backend has replaced the original process.
 const paid = /^\/api\/(?:backends\/(?:chat-completions|text-completions|kobold)\/generate|novelai\/generate|horde\/generate-text)\/?$/i;
@@ -41,8 +43,10 @@ export function installGenerationGuard({ check, notice, unknown }) {
         try {
             const result = await original(input, { ...init, redirect: 'error' });
             if (writing) return result;
-            if (result.status === 409 || result.status === 503) {
-                const code = (await result.clone().json().catch(() => null))?.error?.code;
+            // A forwarded supplier body cannot establish a local pre-dispatch refusal.
+            if ((result.status === 409 || result.status === 503) && !result.headers?.has?.('X-ST-Provider-Status') && !result.headers?.has?.('X-SillyTavern-Vertex-Status')) {
+                const data = await readErrorBody(result.clone().body, init?.signal).then(text => JSON.parse(text)).catch(() => null);
+                const code = data?.error?.code;
                 if (code === 'generation_maintenance' && !handled('maintenance')) notice('服务器维护中，未发送新请求。');
                 else if (code === 'generation_protocol' && !handled('protocol')) notice('页面版本不兼容，请保留草稿并刷新。');
                 else if ((code === 'generation_replay' || code === 'generation_unconfirmed') && !handled('unknown')) unknown();

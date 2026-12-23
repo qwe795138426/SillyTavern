@@ -866,7 +866,7 @@ test('single chat save distinguishes confirmed rejection, bad ACK and transport 
 });
 
 // Use the real guard on both the save and its nested ping. Only the wire is synthetic.
-const guardSource = readFileSync(new URL('../public/scripts/util/generation-guard.js', import.meta.url), 'utf8').replace(/^export /gm, '');
+const guardSource = readFileSync(new URL('../public/scripts/util/generation-guard.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replace(/^export /gm, '');
 function guardedClient(t, { ping = 'open', write = 200, broken = false, group = false, draft = '', compression } = {}) {
     const location = new URL('http://127.0.0.1:12345');
     const requests = [], notices = [], downloads = [], records = [];
@@ -888,7 +888,7 @@ function guardedClient(t, { ping = 'open', write = 200, broken = false, group = 
         if (!write) throw Error(poison);
         return Response.json(write === 200 ? { ok: true, version: 'v2' } : { error: 'version_conflict', message: poison }, { status: write });
     } };
-    const scope = { captureRuntimeScope: diagnostics.captureRuntimeScope, window, location, generationProtocol: 'local', getRequestHeaders: () => ({}),
+    const scope = { readErrorBody: diagnostics.readErrorBody, captureRuntimeScope: diagnostics.captureRuntimeScope, window, location, generationProtocol: 'local', getRequestHeaders: () => ({}),
         document: { baseURI: location.href, getElementById: () => ({ value: draft }) },
         fetch: (...args) => window.fetch(...args), toastr: { warning: notify('warning'), error: notify('error') },
         download: (...args) => downloads.push(args), selected_group: group ? 'g' : null };

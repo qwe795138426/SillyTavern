@@ -1,13 +1,13 @@
 import { checkGeneration, withBackgroundGeneration } from '../background-generation.js';
-import util from 'node:util';
 import { Buffer } from 'node:buffer';
 
 import fetch from 'node-fetch';
 import express from 'express';
 
+import { forwardProviderResponse, readProviderFailure, readProviderJson } from './backends/provider-failure.js';
 import { markProviderFailure, unknownCompletion } from './backends/completion-result.js';
 import { readSecret, SECRET_KEYS } from './secrets.js';
-import { readAllChunks, extractFileFromZipBuffer, forwardFetchResponse } from '../util.js';
+import { readAllChunks, extractFileFromZipBuffer } from '../util.js';
 
 const API_NOVELAI = 'https://api.novelai.net';
 const TEXT_NOVELAI = 'https://text.novelai.net';
@@ -257,8 +257,6 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         }
     }
 
-    console.debug(util.inspect(data, { depth: 4 }));
-
     const args = {
         body: JSON.stringify(data),
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + api_key_novel },
@@ -273,12 +271,11 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         markProviderFailure(response, res);
         if (req.body.streaming) {
             // Pipe remote SSE stream to Express response
-            await forwardFetchResponse(response, res);
+            await forwardProviderResponse(response, res);
         } else {
             if (!response.ok) {
-                const text = await response.text();
+                const text = await readProviderFailure(response, res);
                 let message = text;
-                console.warn(`Novel API returned error: ${response.status} ${response.statusText} ${text}`);
 
                 try {
                     const data = JSON.parse(text);
@@ -291,7 +288,7 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
             }
 
             /** @type {any} */
-            const data = await response.json();
+            const data = await readProviderJson(response, res);
             if (data?.error || typeof data?.output !== 'string' || !data.output.trim()) return unknownCompletion(res);
             return res.send(data);
         }

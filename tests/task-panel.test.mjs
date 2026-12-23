@@ -300,6 +300,7 @@ test('task dialog tracks disconnected jobs, isolated restart, cancellation and p
     const entry = read('index.html').match(/<a id="option_tasks"[^>]*>[\s\S]*?<\/a>/)[0];
     assert.match(read('script.js'), /initTaskPanel\(getRequestHeaders, pageBus\.api, \{\s*scope: .*currentUser.*chatLoadGeneration/);
     app.get('/', (req, res) => res.send(`<!doctype html><meta charset="utf-8"><style>${read('css/popup.css').replace(/^@import.*$/gm, '')}</style>${entry}<script src="/jquery.js"></script><script type="module">import { initTaskPanel } from '/panel.js'; (${browser})(initTaskPanel,'${token}');</script>`));
+    app.get('/util/provider-reason.js', (req, res) => res.type('js').send(read('scripts/util/provider-reason.js')));
     app.get('/util/background-polling.js', (req, res) => res.type('js').send(read('scripts/util/background-polling.js')));
     app.get('/jquery.js', (req, res) => res.type('js').send(read('lib/jquery-3.5.1.min.js')));
     app.get('/anima-api.js', (req, res) => res.type('js').send(read('../../Anima-Memory-System/scripts/api.js')));

@@ -11,6 +11,7 @@ const body = file => readFileSync(new URL(`../public/scripts/${file}.js`, import
 // Keep transport, shared clock and policy in the same synthetic page.
 const source = `${body('util/background-polling')}
 const diagnostics = (() => {
+    ${body('util/provider-reason')}
     ${body('runtime-errors').replace("await import('./util/runtime-bus.js')", '{ pageBus: testBus }')}
     return { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList, fetchTaskList };
 })();

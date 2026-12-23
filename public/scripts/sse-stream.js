@@ -1,5 +1,6 @@
 import { power_user } from './power-user.js';
 import { delay } from './utils.js';
+import { providerReason } from './util/provider-reason.js';
 import { createStreamCheck } from './util/stream-completion.js';
 
 // Symbol for not primary swipe error
@@ -56,7 +57,7 @@ class EventSourceStream {
                     streamBuffer += chunk.slice(start);
                 }
             },
-            flush(controller) {
+            flush: (controller) => {
                 // Some proxies drop the final blank line. Keep malformed tails
                 // marked partial so generation cannot accept a truncated stream.
                 if (streamBuffer) processLine(streamBuffer, controller);
@@ -64,7 +65,11 @@ class EventSourceStream {
                 if (!eventData) return;
                 if (data !== '[DONE]') {
                     try {
-                        JSON.parse(data);
+                        const tail = JSON.parse(data);
+                        // A syntactically valid token or [DONE] may end at EOF. Never
+                        // promote an unterminated error event to provider evidence.
+                        if (this.requireErrorBoundary && (eventType === 'error' || tail?.error || tail?.type === 'error' || tail?.quota_error
+                            || ((tail?.message || tail?.detail) && !tail?.choices?.length && !tail?.candidates?.length && !tail?.type && !tail?.token))) return;
                     } catch {
                         return;
                     }
@@ -395,20 +400,29 @@ export function getEventSourceStream(smooth = power_user.smooth_streaming) {
  * @param {ReadableStream<Uint8Array>} body Response body
  * @param {string} [protocol] Provider of the outgoing request, fixed before reading.
  * @param {boolean} [smooth] Apply the UI streaming effect.
+ * @param {Function} [onProviderError] Observe explicit failures before the stream validator rejects them.
  * @returns {AsyncGenerator<string>}
  */
-export async function* readEventSource(body, protocol = '', smooth = undefined) {
+export async function* readEventSource(body, protocol = '', smooth = undefined, onProviderError = undefined) {
     const stream = getEventSourceStream(smooth);
     const check = protocol && createStreamCheck(protocol);
     let ended = false;
     // Observe the wire frame before smoothing can split or omit an empty final delta.
+    stream.requireErrorBoundary = !!onProviderError;
     stream.observe = event => {
         if (ended) return;
-        if (event.type === 'error') throw new Error('Generation stream returned an error event');
+        if (event.type === 'error') {
+            onProviderError?.(providerReason(event.data));
+            throw new Error('Generation stream returned an error event');
+        }
         if (event.data === '[DONE]') {
             ended = true;
             if (check) check.finish(true);
-        } else if (check) check.observe(JSON.parse(event.data));
+        } else if (check) {
+            const frame = JSON.parse(event.data);
+            if (frame?.error || frame?.type === 'error') onProviderError?.(providerReason(event.data));
+            check.observe(frame);
+        }
     };
     const reader = body.pipeThrough(stream).getReader();
     try {

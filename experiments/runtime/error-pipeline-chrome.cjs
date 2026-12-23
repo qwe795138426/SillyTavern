@@ -83,7 +83,7 @@ const upstream = require('node:http').createServer((req, res) => {
     log('Kobold upstream', call);
     req.resume();
     res.writeHead(429, { 'Content-Type': 'application/json', 'X-Private': marker });
-    res.end(JSON.stringify({ detail: { msg: payload } }));
+    res.end(JSON.stringify({ detail: { msg: payload, code: 'insufficient_balance' } }));
 });
 
 async function main() {
@@ -376,13 +376,13 @@ async function probe(page, port) {
     const final = await tasks('final');
     assert.equal(requests.length, 5);
     clean(generation);
-    assert.match(generation.text, /生成.*HTTP 429.*请求受限/);
-    assert.match(generation.history[0].detail, /生成.*HTTP 429.*配额/);
+    assert.match(generation.text, /上游：余额不足。勿重复提交。#E/);
+    assert.match(generation.history[0].detail, /生成.*HTTP 429.*上游 HTTP 429.*上游：余额不足.*insufficient_balance/);
     assert.equal(generation.history[0].requestId, requests.at(-1).id);
     const item = generation.history[0];
     assert.deepEqual([item.component, item.stage, item.status, item.count], ['generation', 'response', 429, 1]);
     assert.equal(generation.text.split(item.text).length, 2);
-    assert.match(generation.text, /HTTP 429.*#E\d+.*下载本次输入/);
+    assert.match(generation.text, /上游：余额不足.*#E\d+.*下载本次输入/);
     assert.match(item.detail, /HTTP 429.*任务管理 #E\d+/);
     assert(!item.text.includes(item.requestId));
     assert.doesNotMatch(generation.text, /生成未正常完成|文本生成错误|酒馆生成请求结果未知|invalid\.test/);

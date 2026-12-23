@@ -240,7 +240,7 @@ import { initLocales, t } from './scripts/i18n.js';
 import { initTaskPanel } from './scripts/task-panel.js';
 import { pageBus, runtimeEvents } from './scripts/util/runtime-bus.js';
 import { installGenerationGuard } from './scripts/util/generation-guard.js';
-import { captureRuntimeScope, reportRuntimeError, runtimeErrorFor, saveFailureOutcome, invalidateRuntimeScope } from './scripts/runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError, runtimeErrorFor, saveFailureOutcome, invalidateRuntimeScope, readGenerationError, markTextGenerationNotice } from './scripts/runtime-errors.js';
 import { beginBackground, backgroundPending, cancelBackground, captureBackgroundTurn, finishBackground, initBackgroundGeneration, interruptedBackground } from './scripts/background-generation.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
@@ -4340,16 +4340,13 @@ class StreamingProcessor {
             if (this.toolCalls?.length) ToolManager.assertCompleteToolCalls(this.toolCalls);
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
             console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
-        } catch (err) {
+        } catch {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 this.interrupted = true;
                 if (this.ownsScope?.() !== false) {
                     if (this.chatFailure) generationNotice(this.chatFailure);
-                    else {
-                        console.error(err);
-                        unknownGeneration();
-                    }
+                    else unknownGeneration();
                 }
                 await this.onErrorStreaming();
                 this.onInterrupted?.();
@@ -4432,6 +4429,7 @@ export function createRawPrompt(prompt, api, instructOverride, quietToLoud, syst
 /**
  * @typedef {object} GenerateRawParams
  * @prop {string | object[]} [prompt] Prompt to generate a message from. Can be a string or an array of chat-style messages, i.e. [{role: '', content: ''}, ...]
+ * @prop {(text?: string) => void} [onTextFailure] Own the raw text generation failure notice
  * @prop {string} [api] API to use. Main API is used if not specified.
  * @prop {boolean} [instructOverride] true to override instruct mode, false to use the default value
  * @prop {boolean} [quietToLoud] true to generate a message in system mode, false to generate a message in character mode
@@ -4448,12 +4446,14 @@ export function createRawPrompt(prompt, api, instructOverride, quietToLoud, syst
  * @param {GenerateRawParams} params Parameters for generating a message
  * @returns {Promise<object | string>} Raw API response data, or a JSON string extracted from the response when `jsonSchema` is provided.
  */
-export async function generateRawData({ prompt = '', api = null, instructOverride = false, quietToLoud = false, systemPrompt = '', responseLength = null, prefill = '', jsonSchema = null } = {}) {
+export async function generateRawData({ prompt = '', api = null, instructOverride = false, quietToLoud = false, systemPrompt = '', responseLength = null, prefill = '', jsonSchema = null, onTextFailure } = {}) {
     if (!api) {
         api = main_api;
     }
 
     const abortController = new AbortController();
+    const ownsScope = captureRuntimeScope();
+    let textResponse, guardReason, preflight, textFailure;
     const responseLengthCustomized = typeof responseLength === 'number' && responseLength > 0;
     let eventHook = () => { };
 
@@ -4543,7 +4543,13 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
             data = await sendOpenAIRequest('quiet', generateData, abortController.signal, { jsonSchema });
         } else {
             const generateUrl = getGenerateUrl(api);
-            const response = await fetchGeneration(generateUrl, {
+            textFailure = 'network';
+            textResponse = await fetchGeneration(generateUrl, {
+                onGuardFailure(reason, check = false) {
+                    guardReason = reason;
+                    preflight = check;
+                    return typeof onTextFailure === 'function';
+                },
                 method: 'POST',
                 headers: getRequestHeaders(),
                 cache: 'no-cache',
@@ -4551,18 +4557,17 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
                 signal: abortController.signal,
             });
 
-            if (!response.ok) {
-                throw await response.json();
-            }
-
-            data = await response.json();
+            textFailure = textResponse.ok ? 'format' : 'http';
+            if (!textResponse.ok) throw await readGenerationError(textResponse, abortController.signal);
+            data = await textResponse.json();
+            textFailure = data?.error ? 'failed' : undefined;
         }
 
         // should only happen for text completions
         // other frontend paths do not return data if calling the backend fails,
         // they throw things instead
         if (data.error) {
-            throw new Error(data.response);
+            throw new Error('Generation failed');
         }
 
         if (jsonSchema) {
@@ -4570,6 +4575,17 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
         }
 
         return data;
+    } catch (error) {
+        if (textFailure && onTextFailure) {
+            const refused = guardReason === 'maintenance' || guardReason === 'protocol';
+            const item = ownsScope() && !abortController.signal.aborted ? reportRuntimeError({
+                component: 'generation', stage: preflight ? 'check' : textResponse ? 'response' : 'dispatch',
+                reason: refused || preflight ? guardReason : textFailure, response: textResponse, error,
+                outcome: preflight ? 'not_sent' : refused ? 'rejected' : 'unknown',
+            }) : undefined;
+            try { onTextFailure(item?.text); } catch { /* Preserve the original rejection. */ }
+        }
+        throw error;
     } finally {
         eventSource.removeListener(event_types.GENERATION_STOPPED, abortHook);
         if (responseLengthCustomized && TempResponseLength.isCustomized()) {
@@ -4585,13 +4601,13 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
  * @param {GenerateRawParams} params Parameters for generating a message
  * @returns {Promise<string>} Generated output: a cleaned-up message string when `jsonSchema` is not provided, or an extracted JSON string conforming to `jsonSchema` when it is.
  */
-export async function generateRaw({ prompt = '', api = null, instructOverride = false, quietToLoud = false, systemPrompt = '', responseLength = null, trimNames = true, prefill = '', jsonSchema = null } = {}) {
+export async function generateRaw({ prompt = '', api = null, instructOverride = false, quietToLoud = false, systemPrompt = '', responseLength = null, trimNames = true, prefill = '', jsonSchema = null, onTextFailure } = {}) {
     if (arguments.length > 0 && typeof arguments[0] !== 'object') {
         console.trace('generateRaw called with positional arguments. Please use an object instead.');
         [prompt, api, instructOverride, quietToLoud, systemPrompt, responseLength, trimNames, prefill, jsonSchema] = arguments;
     }
 
-    const data = await generateRawData({ prompt, api, instructOverride, quietToLoud, systemPrompt, responseLength, prefill, jsonSchema });
+    const data = await generateRawData({ prompt, api, instructOverride, quietToLoud, systemPrompt, responseLength, prefill, jsonSchema, onTextFailure });
 
     // JSON string (matching the provided schema) will already be extracted.
     if (jsonSchema) {
@@ -6152,6 +6168,19 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
         if (backgroundTurn && generationController !== abortController) return;
         const headers = dispatchHeaders();
+        const options = {
+            jsonSchema, assertTarget: assertDispatch, onChatFailure,
+            onResponse: response => {
+                responseReason = response.ok ? 'format' : 'http';
+                modelResponse = response;
+            },
+            onGuardFailure: (reason, preflight = false) => {
+                if (generationController !== abortController || generationController.signal.aborted) return false;
+                preflightFailed = preflight;
+                guardReason = reason;
+                return true;
+            },
+        };
         if (isStreamingEnabled() && type !== 'quiet') {
             const processor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
             streamingProcessor = processor;
@@ -6168,7 +6197,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 processor.backgroundId = background.id;
                 processor.onInterrupted = () => interruptedBackground(background.id);
             }
-            processor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch, onChatFailure });
+            processor.generator = await sendStreamingRequest(type, generate_data, { ...options, background: { ...headers, ...background?.headers } });
             receivedResponse = true;
             assertTarget();
             if (streamingProcessor !== processor) return;
@@ -6240,19 +6269,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             }
         } else {
             background = beginBackground(type, depth, jsonSchema, generationController.signal, backgroundTurn);
-            const data = await sendGenerationRequest(type, generate_data, {
-                jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch, onChatFailure,
-                onResponse: response => {
-                    responseReason = response.ok ? 'format' : 'http';
-                    modelResponse = response;
-                },
-                onGuardFailure: (reason, preflight = false) => {
-                    if (generationController !== abortController || generationController.signal.aborted) return false;
-                    preflightFailed = preflight;
-                    guardReason = reason;
-                    return true;
-                },
-            });
+            const data = await sendGenerationRequest(type, generate_data, { ...options, background: { ...headers, ...background?.headers } });
             receivedResponse = true;
             return data;
         }
@@ -6352,8 +6369,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             if (type !== 'quiet' && chat.length) unknownTurns.add(chat.at(-1));
             unblockGeneration(type);
 
-            notifyFailure('failed');
-            throw new Error(data?.response);
+            const error = new Error('Generation failed');
+            markTextGenerationNotice(error);
+            notifyFailure('failed', error);
+            throw error;
         }
 
         if (jsonSchema) {
@@ -6465,12 +6484,12 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         return Object.defineProperty(new String(getMessage), 'messageChunk', { value: messageChunk });
     }
 
-    function notifyFailure(reason) {
+    function notifyFailure(reason, error) {
         if (!ownsScope()) return;
         const refused = guardReason === 'maintenance' || guardReason === 'protocol';
         const item = reportRuntimeError({
             component: 'generation', stage: modelResponse ? 'response' : guardReason && !preflightFailed ? 'dispatch' : 'check',
-            reason: refused ? guardReason : reason, response: modelResponse,
+            reason: refused ? guardReason : reason, response: modelResponse, error,
             outcome: preflightFailed ? 'not_sent' : refused ? 'rejected' : modelResponse || guardReason ? 'unknown' : 'unconfirmed',
         });
         generationNotice(item?.text ?? '生成未正常完成，请先核对已保存的消息和用量。', textareaText);
@@ -6482,6 +6501,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
      * @throws {Error|object} Re-throws the exception
      */
     function onError(exception) {
+        if (!chatFailure && (modelResponse || guardReason)) markTextGenerationNotice(exception);
         const flags = responseReason === 'http' ? {} : generationFailureFlags(exception);
         if (flags.target || flags.save) throw exception;
         if (flags.unknown && type !== 'quiet' && ownsInput() && chat.length) unknownTurns.add(chat.at(-1));
@@ -6496,7 +6516,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             if (ownsScope()) generationNotice(refusal.message, textareaText);
         } else if (ownsScope() && !generationController.signal.aborted && !ownerProcessor?.abortController.signal.aborted && (chatFailure || modelResponse || guardReason || textareaText)) {
             if (chatFailure) generationNotice(chatFailure, textareaText);
-            else notifyFailure(responseReason ?? guardReason ?? 'failed');
+            else notifyFailure(responseReason ?? guardReason ?? 'failed', exception);
         } else if (ownsScope() && textareaText) {
             generationNotice('生成已停止，请核对已保存的消息和用量。', textareaText);
         }
@@ -7115,8 +7135,8 @@ function setInContextMessages(msgInContextCount, type) {
 /**
  * @typedef {object} AdditionalRequestOptions
  * @property {(reason: string, preflight?: boolean) => boolean} [onGuardFailure] Accept responsibility for the guard notice
- * @property {(text: string) => void} [onChatFailure] Own the Chat Completion notice for this turn
- * @property {(response: Response) => void} [onResponse] Capture this turn's non-streaming response before parsing
+ * @property {(text: string) => void} [onChatFailure] Own the generation adapter notice for this turn
+ * @property {(response: Response) => void} [onResponse] Capture this turn's non-streaming response or failed stream handshake
  * @property {Record<string, string>} [background] Headers for a recoverable chat turn
  * @property {(headers: Record<string, string>) => void} [assertTarget] Synchronous check immediately before model dispatch
  * @property {JsonSchema} [jsonSchema]
@@ -7139,6 +7159,7 @@ export async function sendGenerationRequest(type, data, options = {}) {
         return await generateHorde(data.prompt, data, abortController.signal, true, options.background, options.assertTarget);
     }
 
+    const { signal } = abortController;
     const response = await fetchGeneration(getGenerateUrl(main_api), {
         onGuardFailure: options.onGuardFailure,
         assertTarget: options.assertTarget,
@@ -7146,12 +7167,12 @@ export async function sendGenerationRequest(type, data, options = {}) {
         headers: { ...getRequestHeaders(), ...options.background },
         cache: 'no-cache',
         body: JSON.stringify(data),
-        signal: abortController.signal,
+        signal,
     });
 
     try { options.onResponse?.(response); } catch { /* Diagnostics must not affect parsing or rejection. */ }
     if (!response.ok) {
-        throw await response.json();
+        throw await readGenerationError(response, signal);
     }
 
     return await response.json();
@@ -7173,11 +7194,11 @@ export async function sendStreamingRequest(type, data, options = {}) {
         case 'openai':
             return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, options);
         case 'textgenerationwebui':
-            return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget);
+            return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget, options);
         case 'novel':
-            return await generateNovelWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget);
+            return await generateNovelWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget, options);
         case 'kobold':
-            return await generateKoboldWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget);
+            return await generateKoboldWithStreaming(data, streamingProcessor.abortController.signal, options.background, options.assertTarget, options);
         default:
             throw new Error('Streaming is enabled, but the current API does not support streaming.');
     }

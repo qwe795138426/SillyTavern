@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import express from 'express';
 import fetch from 'node-fetch';
 
+import { forwardProviderResponse, readProviderFailure, readProviderJson } from './provider-failure.js';
 import { markProviderFailure, unknownCompletion } from './completion-result.js';
-import { forwardFetchResponse } from '../../util.js';
 import { getOverrideHeaders, setAdditionalHeaders, setAdditionalHeadersByType } from '../../additional-headers.js';
 import { TEXTGEN_TYPES } from '../../constants.js';
 
@@ -82,7 +82,6 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         }
     }
 
-    console.debug(this_settings);
     const args = {
         body: JSON.stringify(this_settings),
         headers: Object.assign(
@@ -97,18 +96,18 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         const started = Date.now();
         const response = await fetch(url, { method: 'POST', redirect: 'error', ...args });
         markProviderFailure(response, response_generate);
-        if (request.body.streaming) return await forwardFetchResponse(response, response_generate);
+        if (request.body.streaming) return await forwardProviderResponse(response, response_generate);
         try {
             request.recordProviderStep?.('upstream', response.status, Date.now() - started);
         } catch { /* Diagnostics must not replace the provider response. */ }
         if (!response.ok) {
-            const errorText = await response.text();
+            const errorText = await readProviderFailure(response, response_generate);
             let message = errorText;
             try { message = JSON.parse(errorText)?.detail?.msg || errorText; } catch { /* Plain text error. */ }
             // Preserve rate limiting without passing provider auth challenges or other statuses through.
             return response_generate.status(response.status === 429 ? 429 : 400).send({ error: { message } });
         }
-        const data = await response.json();
+        const data = await readProviderJson(response, response_generate);
         const reply = data?.results?.[0]?.text;
         if (data?.error || typeof reply !== 'string' || !reply.trim()) return unknownCompletion(response_generate);
         return response_generate.send(data);

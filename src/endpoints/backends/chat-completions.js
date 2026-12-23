@@ -1,4 +1,5 @@
 /* eslint-disable dot-notation */
+import { forwardProviderResponse, readProviderFailure, readProviderJson } from './provider-failure.js';
 import { checkGeneration, generationPaused, withBackgroundGeneration } from '../../background-generation.js';
 import { markProviderFailure, sendChatCompletion, unknownCompletion } from './completion-result.js';
 import { createHmac } from 'node:crypto';
@@ -27,7 +28,6 @@ import {
     POLLINATIONS_ENDPOINT,
 } from '../../constants.js';
 import {
-    forwardFetchResponse,
     getConfigValue,
     tryParse,
     uuidv4,
@@ -411,8 +411,6 @@ async function sendClaudeRequest(request, response) {
             additionalHeaders['anthropic-beta'] = betaHeaders.join(',');
         }
 
-        console.debug('Claude request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/messages', {
             method: 'POST',
             signal: controller.signal,
@@ -428,25 +426,23 @@ async function sendClaudeRequest(request, response) {
 
         if (request.body.stream) {
             // Pipe remote SSE stream to Express response
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const generateResponseText = await generateResponse.text();
-                console.warn(color.red(`Claude API returned error: ${generateResponse.status} ${generateResponse.statusText}\n${generateResponseText}\n${divider}`));
+                await readProviderFailure(generateResponse, response);
                 return response.status(500).send({ error: true });
             }
 
             /** @type {any} */
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             const responseText = generateResponseJson?.content?.[0]?.text || '';
-            console.debug('Claude response:', generateResponseJson);
 
             // Wrap it back to OAI format + save the original content
             const reply = { choices: [{ 'message': { 'content': responseText } }], content: generateResponseJson.content };
             return sendChatCompletion(response, reply, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error(color.red(`Error communicating with Claude: ${error}\n${divider}`));
+        console.error('Error communicating with Claude');
         if (!response.headersSent) {
             return response.status(500).send({ error: true });
         }
@@ -476,7 +472,8 @@ async function sendMakerSuiteRequest(request, response) {
             authType = auth.authType;
             console.debug(`Using Vertex AI authentication type: ${authType}`);
         } catch (error) {
-            console.warn(`${apiName} authentication failed: ${error.message}`);
+            response.set('X-ST-Provider-Status', 'local');
+            console.warn(`${apiName} authentication failed`);
             return response.status(400).send({ error: true, message: error.message });
         }
     } else {
@@ -729,7 +726,7 @@ async function sendMakerSuiteRequest(request, response) {
                     const serviceAccount = JSON.parse(serviceAccountJson);
                     projectId = getProjectIdFromServiceAccount(serviceAccount);
                 } catch (error) {
-                    console.error('Failed to extract project ID from Service Account JSON:', error);
+                    console.error('Failed to extract project ID from Service Account JSON');
                     return response.status(400).send({ error: true });
                 }
                 const region = request.body.vertexai_region || 'us-central1';
@@ -761,12 +758,9 @@ async function sendMakerSuiteRequest(request, response) {
         });
 
         if (useVertexAi && !generateResponse.ok) {
-            const errorBody = Buffer.from(await generateResponse.arrayBuffer());
+            const errorBody = await readProviderFailure(generateResponse, response);
             const upstreamStatus = generateResponse.status;
-            console.warn(`${apiName} API returned HTTP ${upstreamStatus}`);
             response.set('X-SillyTavern-Vertex-Status', String(upstreamStatus));
-            const retryAfter = generateResponse.headers.get('retry-after');
-            if (retryAfter) response.set('Retry-After', retryAfter);
             const mimeType = generateResponse.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
             response.type(mimeType === 'application/json' || mimeType?.endsWith('+json') ? 'application/json' : 'text/plain');
             // Preserve the Basic auth session when the upstream rejects its own credentials.
@@ -776,7 +770,7 @@ async function sendMakerSuiteRequest(request, response) {
         if (stream) {
             try {
                 // Pipe remote SSE stream to Express response
-                await forwardFetchResponse(generateResponse, response);
+                await forwardProviderResponse(generateResponse, response);
             } catch (error) {
                 console.error('Error forwarding streaming response:', error);
                 if (!response.headersSent) {
@@ -785,14 +779,13 @@ async function sendMakerSuiteRequest(request, response) {
             }
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`${apiName} API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
 
             /** @type {any} */
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
 
             const candidates = generateResponseJson?.candidates;
             if (!Array.isArray(candidates) || !candidates[0]) {
@@ -816,7 +809,7 @@ async function sendMakerSuiteRequest(request, response) {
             console.error('SillyTavern connection to Vertex AI failed', code);
             return response.status(502).json({ error: { code, message: `SillyTavern could not complete the connection to Vertex AI (${code}).` } });
         }
-        console.error(`Error communicating with ${apiName} API:`, error);
+        console.error(`Error communicating with ${apiName} API`);
         if (!response.headersSent) {
             return response.status(500).send({ error: true });
         }
@@ -878,24 +871,21 @@ async function sendAI21Request(request, response) {
         signal: controller.signal,
     };
 
-    console.debug('AI21 request:', body);
-
     try {
         const generateResponse = await fetch(API_AI21 + '/chat/completions', options);
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`AI21 API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with AI21 API: ', error);
+        console.error('Error communicating with AI21 API');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -969,23 +959,20 @@ async function sendMistralAIRequest(request, response) {
             timeout: 0,
         };
 
-        console.debug('MisralAI request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`MistralAI API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with MistralAI API: ', error);
+        console.error('Error communicating with MistralAI API');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1054,8 +1041,6 @@ async function sendCohereRequest(request, response) {
             };
         }
 
-        console.debug('Cohere request:', requestBody);
-
         const config = {
             method: 'POST',
             headers: {
@@ -1072,20 +1057,19 @@ async function sendCohereRequest(request, response) {
 
         if (request.body.stream) {
             const stream = await fetch(apiUrl, config);
-            await forwardFetchResponse(stream, response);
+            await forwardProviderResponse(stream, response);
         } else {
             const generateResponse = await fetch(apiUrl, config);
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`Cohere API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with Cohere API: ', error);
+        console.error('Error communicating with Cohere API');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1180,24 +1164,21 @@ async function sendDeepSeekRequest(request, response) {
             signal: controller.signal,
         };
 
-        console.debug('DeepSeek request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
 
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`DeepSeek API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with DeepSeek API: ', error);
+        console.error('Error communicating with DeepSeek API');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1286,24 +1267,21 @@ async function sendXaiRequest(request, response) {
             signal: controller.signal,
         };
 
-        console.debug('xAI request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
 
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`xAI API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with xAI API: ', error);
+        console.error('Error communicating with xAI API');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1391,24 +1369,21 @@ async function sendAimlapiRequest(request, response) {
             signal: controller.signal,
         };
 
-        console.debug('AI/ML API request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
 
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn(`AI/ML API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with AI/ML API: ', error);
+        console.error('Error communicating with AI/ML API');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1503,24 +1478,21 @@ async function sendElectronHubRequest(request, response) {
             signal: controller.signal,
         };
 
-        console.debug('Electron Hub request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
 
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn('Electron Hub returned error: ', errorText);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with Electron Hub: ', error);
+        console.error('Error communicating with Electron Hub');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1604,24 +1576,21 @@ async function sendChutesRequest(request, response) {
             signal: controller.signal,
         };
 
-        console.debug('Chutes request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
 
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn('Chutes returned error: ', errorText);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with Chutes: ', error);
+        console.error('Error communicating with Chutes');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1685,24 +1654,21 @@ async function sendMinimaxRequest(request, response) {
             signal: controller.signal,
         };
 
-        console.debug('MiniMax request:', requestBody);
-
         const generateResponse = await fetch(apiUrl + '/chat/completions', config);
 
         if (request.body.stream) {
-            await forwardFetchResponse(generateResponse, response);
+            await forwardProviderResponse(generateResponse, response);
         } else {
             if (!generateResponse.ok) {
-                const errorText = await generateResponse.text();
-                console.warn('MiniMax returned error: ', errorText);
+                const errorText = await readProviderFailure(generateResponse, response);
                 const errorJson = tryParse(errorText) ?? { error: true };
                 return response.status(500).send(errorJson);
             }
-            const generateResponseJson = await generateResponse.json();
+            const generateResponseJson = await readProviderJson(generateResponse, response);
             return sendChatCompletion(response, generateResponseJson, request.body.chat_completion_source);
         }
     } catch (error) {
-        console.error('Error communicating with MiniMax: ', error);
+        console.error('Error communicating with MiniMax');
         if (!response.headersSent) {
             response.send({ error: true });
         } else {
@@ -1779,27 +1745,27 @@ async function sendAzureOpenAIRequest(request, response) {
     };
 
     console.info(`Sending request to Azure OpenAI: ${endpointUrl}`);
-    console.debug('Azure OpenAI Request Body:', apiRequestBody);
     try {
         const fetchResponse = await fetch(endpointUrl, config);
 
         if (request.body.stream) {
-            return await forwardFetchResponse(fetchResponse, response);
+            return await forwardProviderResponse(fetchResponse, response);
         }
 
         if (fetchResponse.ok) {
             /** @type {any} */
-            const json = await fetchResponse.json();
+            const json = await readProviderJson(fetchResponse, response);
             return sendChatCompletion(response, json, request.body.chat_completion_source);
         }
 
-        const text = await fetchResponse.text();
+        const text = await readProviderFailure(fetchResponse, response);
         const data = tryParse(text) || { error: { message: fetchResponse.statusText || 'Unknown error occurred' } };
         return response.status(500).send(data);
     } catch (error) {
         const message = error.name === 'AbortError'
             ? 'Request was aborted by the client.'
             : (error.message || 'An unknown network error occurred.');
+        if (!response.hasHeader('X-ST-Provider-Status')) response.set('X-ST-Provider-Status', 'local');
         return response.status(500).send({ error: { message, ...error } });
     }
 }
@@ -2757,28 +2723,24 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
             redirect: customAuth?.redirect,
         };
 
-        console.debug('Chat Completion request:', redactCustomKey(customAuth, requestBody));
-
         const fetchResponse = await fetch(endpointUrl, config);
         markProviderFailure(fetchResponse, response);
 
         if (request.body.stream) {
             console.info('Streaming request in progress');
-            return await forwardFetchResponse(fetchResponse, response, { transformErrorText: text => redactCustomKey(customAuth, text) });
+            return await forwardProviderResponse(fetchResponse, response, { transformErrorText: text => redactCustomKey(customAuth, text) });
         }
 
         if (fetchResponse.ok) {
             /** @type {any} */
-            const json = await fetchResponse.json();
-            console.debug('Chat Completion response:', redactCustomKey(customAuth, json));
+            const json = await readProviderJson(fetchResponse, response);
             return sendChatCompletion(response, json, request.body.chat_completion_source);
         } else {
-            const responseText = await fetchResponse.text();
+            const responseText = await readProviderFailure(fetchResponse, response);
             const errorData = tryParse(responseText);
 
             const message = fetchResponse.statusText || 'Unknown error occurred';
             const quota_error = fetchResponse.status === 429 && errorData?.error?.type === 'insufficient_quota';
-            console.error('Chat completion request error: ', message, redactCustomKey(customAuth, responseText));
 
             if (!response.headersSent) {
                 response.send({ error: { message }, quota_error: quota_error });
@@ -2789,14 +2751,11 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
             }
         }
     } catch (error) {
+        if (!response.headersSent && !response.hasHeader('X-ST-Provider-Status')) response.set('X-ST-Provider-Status', 'local');
         if (error instanceof CustomAuthError) return response.status(400).send({ error: { message: error.message, code: error.code } });
         // A managed Custom key must not reach the log or the client through an error either.
         const errorMessage = redactCustomKey(customAuth, String(error.message ?? ''));
-        if (customAuth?.key) {
-            console.error('Generation failed', errorMessage, error.code ?? '');
-        } else {
-            console.error('Generation failed', error);
-        }
+        console.error('Generation failed');
         const message = error.code === 'ECONNREFUSED'
             ? `Connection refused: ${errorMessage}`
             : errorMessage || 'Unknown error occurred';

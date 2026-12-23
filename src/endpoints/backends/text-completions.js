@@ -1,4 +1,5 @@
 import { checkGeneration, withBackgroundGeneration } from '../../background-generation.js';
+import { forwardProviderResponse, readProviderFailure, readProviderJson } from './provider-failure.js';
 import { markProviderFailure, sendTextCompletion } from './completion-result.js';
 import fetch from 'node-fetch';
 import express from 'express';
@@ -14,7 +15,7 @@ import {
     FEATHERLESS_KEYS,
     OPENAI_KEYS,
 } from '../../constants.js';
-import { forwardFetchResponse, trimV1, getConfigValue, isHttpsUrlOnDomain } from '../../util.js';
+import { trimV1, getConfigValue, isHttpsUrlOnDomain } from '../../util.js';
 import { setAdditionalHeaders } from '../../additional-headers.js';
 import { createHash } from 'node:crypto';
 
@@ -66,7 +67,7 @@ export function resolveApiServer(apiType, apiServer) {
  * @returns {Promise<any>} Nothing valuable
  */
 async function parseOllamaStream(jsonStream, request, response) {
-    if (!jsonStream.ok) return forwardFetchResponse(jsonStream, response);
+    if (!jsonStream.ok) return forwardProviderResponse(jsonStream, response);
     if (!jsonStream.body) return response.status(500).send({ error: true });
     const body = jsonStream.body;
     const cancel = () => body.destroy();
@@ -317,7 +318,6 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
 
         const apiType = request.body.api_type;
         const baseUrl = request.body.api_server;
-        console.debug(request.body);
 
         const controller = new AbortController();
         request.socket.removeAllListeners('close');
@@ -442,12 +442,11 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         if (request.body.api_type === TEXTGEN_TYPES.OLLAMA && request.body.stream) {
             await parseOllamaStream(completionsReply, request, response);
         } else if (request.body.stream) {
-            await forwardFetchResponse(completionsReply, response);
+            await forwardProviderResponse(completionsReply, response);
         } else {
             if (completionsReply.ok) {
                 /** @type {any} */
-                const data = await completionsReply.json();
-                console.debug('Endpoint response:', data);
+                const data = await readProviderJson(completionsReply, response);
 
                 // Map InfermaticAI response to OAI completions format
                 if (apiType === TEXTGEN_TYPES.INFERMATICAI) {
@@ -456,7 +455,7 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
 
                 return sendTextCompletion(response, data, apiType);
             } else {
-                const text = await completionsReply.text();
+                const text = await readProviderFailure(completionsReply, response);
                 const errorBody = { error: true, status: completionsReply.status, response: text };
 
                 return !response.headersSent
@@ -468,7 +467,8 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         const status = error?.status ?? error?.code ?? 'UNKNOWN';
         const text = error?.error ?? error?.statusText ?? error?.message ?? 'Unknown error on /generate endpoint';
         let value = { error: true, status: status, response: text };
-        console.error('Endpoint error:', error);
+        if (!response.headersSent && !response.hasHeader('X-ST-Provider-Status')) response.set('X-ST-Provider-Status', 'local');
+        console.error('Endpoint error');
 
         return !response.headersSent
             ? response.send(value)

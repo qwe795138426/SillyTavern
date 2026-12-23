@@ -108,7 +108,7 @@ async function run(t, mode, runtime, save) {
               if (valid()) { version=next; await fetch('/seen/'+new URLSearchParams(location.search).get('tab')+'/'+version); }
           }`],
     ]);
-    for (const name of ['background-generation', 'runtime-errors', 'task-panel', 'util/background-polling', 'util/runtime-bus', 'extension-services', 'util/runtime-scheduler', 'util/background-events', 'util/background-effect-input']) {
+    for (const name of ['background-generation', 'runtime-errors', 'task-panel', 'util/provider-reason', 'util/background-polling', 'util/runtime-bus', 'extension-services', 'util/runtime-scheduler', 'util/background-events', 'util/background-effect-input']) {
         modules.set(`/scripts/${name}.js`, read(`public/scripts/${name}.js`));
     }
     const app = express();

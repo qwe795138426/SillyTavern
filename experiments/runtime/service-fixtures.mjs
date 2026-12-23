@@ -97,7 +97,7 @@ function runner() {
 // Serve the host modules unchanged. Supply inert ES exports for unrelated app dependencies.
 export function browserModules(baseline = false) {
     const modules = new Map();
-    for (const path of ['/lib/eventemitter.js', '/lib/jquery-3.5.1.min.js', '/scripts/events.js', '/scripts/st-context.js', '/scripts/extensions.js', '/scripts/extension-services.js', '/scripts/runtime-errors.js', '/scripts/util/runtime-bus.js']) {
+    for (const path of ['/lib/eventemitter.js', '/lib/jquery-3.5.1.min.js', '/scripts/events.js', '/scripts/st-context.js', '/scripts/extensions.js', '/scripts/extension-services.js', '/scripts/runtime-errors.js', '/scripts/util/provider-reason.js', '/scripts/util/runtime-bus.js']) {
         const oldHost = baseline && ['/scripts/st-context.js', '/scripts/extensions.js'].includes(path);
         modules.set(path, read((oldHost ? 'baseline/public' : 'public') + path));
     }

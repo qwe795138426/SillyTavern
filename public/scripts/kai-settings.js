@@ -21,6 +21,7 @@ import {
     power_user,
 } from './power-user.js';
 import { readEventSource } from './sse-stream.js';
+import { captureRuntimeScope, observeGenerationStream, readStreamFailure } from './runtime-errors.js';
 import { getSortableDelay, versionCompare } from './utils.js';
 
 export let koboldai_settings;
@@ -221,45 +222,32 @@ export function getKoboldGenerationData(finalPrompt, settings, maxLength, maxCon
     return generate_data;
 }
 
-function tryParseStreamingError(response, decoded) {
-    try {
-        const data = JSON.parse(decoded);
-
-        if (!data) {
-            return;
-        }
-
-        if (data.error) {
-            toastr.error(data.error.message || response.statusText, 'KoboldAI API');
-            throw new Error(data);
-        }
-    } catch {
-        // No JSON. Do nothing.
-    }
-}
-
-export async function generateKoboldWithStreaming(generate_data, signal, background = {}, assertTarget = undefined) {
+export async function generateKoboldWithStreaming(generate_data, signal, background = {}, assertTarget = undefined, options = {}) {
+    const ownsScope = captureRuntimeScope();
     const response = await fetchGeneration('/api/backends/kobold/generate', {
         assertTarget,
+        onGuardFailure: options.onGuardFailure,
         headers: { ...getRequestHeaders(), ...background },
         body: JSON.stringify(generate_data),
         method: 'POST',
         signal: signal,
     });
     if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
+        await readStreamFailure(response, signal, options, ownsScope, 'KoboldAI API');
         throw new Error(`Got response status ${response.status}`);
     }
-    return async function* streamData() {
+    return observeGenerationStream(streamData, response, signal, options, ownsScope, 'KoboldAI API');
+
+    async function* streamData(onProviderError) {
         let text = '';
-        for await (const rawData of readEventSource(response.body, 'token-eof')) {
+        for await (const rawData of readEventSource(response.body, 'token-eof', undefined, onProviderError)) {
             const data = JSON.parse(rawData);
             if (data?.token) {
                 text += data.token;
             }
             yield { text, swipes: [], toolCalls: [], state: {} };
         }
-    };
+    }
 }
 
 const sliders = [

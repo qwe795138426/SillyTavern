@@ -24,6 +24,7 @@ import { power_user, registerDebugFunction } from './power-user.js';
 import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPriorityEnabled } from './samplerSelect.js';
 import { SECRET_KEYS, writeSecret } from './secrets.js';
 import { readEventSource } from './sse-stream.js';
+import { captureRuntimeScope, observeGenerationStream, readStreamFailure, providerReason } from './runtime-errors.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
@@ -1287,11 +1288,13 @@ function setSettingByName(setting, value, trigger) {
  * @returns {Promise<(function(): AsyncGenerator<{swipes: [], text: string, toolCalls: [], logprobs: {token: string, topLogprobs: Candidate[]}|null}, void, *>)|*>}
  * @throws {Error} - If the response status is not OK, or from within the generator
  */
-export async function generateTextGenWithStreaming(generate_data, signal, background = {}, assertTarget = undefined) {
+export async function generateTextGenWithStreaming(generate_data, signal, background = {}, assertTarget = undefined, options = {}) {
+    const ownsScope = captureRuntimeScope();
     generate_data.stream = true;
 
     const response = await fetchGeneration('/api/backends/text-completions/generate', {
         assertTarget,
+        onGuardFailure: options.onGuardFailure,
         headers: {
             ...getRequestHeaders(),
             ...background,
@@ -1302,19 +1305,21 @@ export async function generateTextGenWithStreaming(generate_data, signal, backgr
     });
 
     if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
+        await readStreamFailure(response, signal, options, ownsScope, 'Text Completion API');
         throw new Error(`Got response status ${response.status}`);
     }
 
-    return async function* streamData() {
+    return observeGenerationStream(streamData, response, signal, options, ownsScope, 'Text Completion API');
+
+    async function* streamData(onProviderError) {
         let text = '';
         /** @type {import('./logprobs.js').TokenLogprobs | import('./logprobs.js').TokenLogprobs[] | null} */
         let logprobs = null;
         const swipes = [];
         const toolCalls = [];
         const state = { reasoning: '' };
-        for await (const rawData of readEventSource(response.body, generate_data.api_type)) {
-            tryParseStreamingError(response, rawData);
+        for await (const rawData of readEventSource(response.body, generate_data.api_type, undefined, onProviderError)) {
+            tryParseStreamingError(response, rawData, onProviderError);
             const data = JSON.parse(rawData);
 
             if (data?.choices?.[0]?.index > 0) {
@@ -1333,7 +1338,7 @@ export async function generateTextGenWithStreaming(generate_data, signal, backgr
 
             yield { text, swipes, logprobs, toolCalls, state };
         }
-    };
+    }
 }
 
 /**
@@ -1435,13 +1440,14 @@ export function parseTabbyLogprobs(data) {
 }
 
 /**
- * Parses errors in streaming responses and displays them in toastr.
+ * Preserve the adapter rejection while reporting only recognized stream errors.
  * @param {Response} response - Response from the server.
  * @param {string} decoded - Decoded response body.
+ * @param {Function} [onProviderError] Capture safe evidence for this stream.
  * @returns {void} Nothing.
  * @throws {Error} If the response contains an error message, throws Error with the message.
  */
-function tryParseStreamingError(response, decoded) {
+function tryParseStreamingError(response, decoded, onProviderError = undefined) {
     let data = {};
 
     try {
@@ -1450,11 +1456,12 @@ function tryParseStreamingError(response, decoded) {
         // No JSON. Do nothing.
     }
 
+    if (!data?.error && data?.type !== 'error' && (data?.choices?.length || typeof data?.token === 'string' || typeof data?.content === 'string')) return;
     const message = data?.error?.message || data?.error || data?.message || data?.detail;
 
     if (message) {
-        toastr.error(message, 'Text Completion API');
-        throw new Error(message);
+        if (response.ok) onProviderError?.(providerReason(decoded));
+        throw new Error('Text completion stream error');
     }
 }
 

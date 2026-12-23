@@ -14,6 +14,7 @@ import {
 import { MAX_CONTEXT_DEFAULT, MAX_RESPONSE_DEFAULT, power_user } from './power-user.js';
 import { getTextTokens, tokenizers } from './tokenizers.js';
 import { readEventSource } from './sse-stream.js';
+import { captureRuntimeScope, observeGenerationStream, readStreamFailure } from './runtime-errors.js';
 import {
     getSortableDelay,
     getStringHash,
@@ -722,40 +723,27 @@ export function adjustNovelInstructionPrompt(prompt) {
     return stripedPrompt;
 }
 
-function tryParseStreamingError(response, decoded) {
-    try {
-        const data = JSON.parse(decoded);
-
-        if (!data) {
-            return;
-        }
-
-        if (data.message || data.error) {
-            toastr.error(data.message || data.error?.message || response.statusText, 'NovelAI API');
-            throw new Error(data);
-        }
-    } catch {
-        // No JSON. Do nothing.
-    }
-}
-
-export async function generateNovelWithStreaming(generate_data, signal, background = {}, assertTarget = undefined) {
+export async function generateNovelWithStreaming(generate_data, signal, background = {}, assertTarget = undefined, options = {}) {
+    const ownsScope = captureRuntimeScope();
     generate_data.streaming = nai_settings.streaming_novel;
 
     const response = await fetchGeneration('/api/novelai/generate', {
         assertTarget,
+        onGuardFailure: options.onGuardFailure,
         headers: { ...getRequestHeaders(), ...background },
         body: JSON.stringify(generate_data),
         method: 'POST',
         signal: signal,
     });
     if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
+        await readStreamFailure(response, signal, options, ownsScope, 'NovelAI API');
         throw new Error(`Got response status ${response.status}`);
     }
-    return async function* streamData() {
+    return observeGenerationStream(streamData, response, signal, options, ownsScope, 'NovelAI API');
+
+    async function* streamData(onProviderError) {
         let text = '';
-        for await (const rawData of readEventSource(response.body, 'token-eof')) {
+        for await (const rawData of readEventSource(response.body, 'token-eof', undefined, onProviderError)) {
             const data = JSON.parse(rawData);
 
             if (data.token) {
@@ -764,7 +752,7 @@ export async function generateNovelWithStreaming(generate_data, signal, backgrou
 
             yield { text, swipes: [], logprobs: parseNovelAILogprobs(data.logprobs), toolCalls: [], state: {} };
         }
-    };
+    }
 }
 
 /**

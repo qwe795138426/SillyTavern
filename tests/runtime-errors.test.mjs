@@ -309,10 +309,10 @@ test('same-origin native Retry-After is a floor, not a timer overflow or an auto
         assert.equal(response.bodyUsed, false);
         const item = reportRuntimeError({ component: 'generation', stage: 'response', reason: 'http', vertex: true, response, outcome: 'unknown' });
         assert.equal(item.action, undefined);
-        assert.match(item.detail, /HTTP 429 · Vertex AI HTTP 429 · #deadbeef-123.*未自动重发/);
+        assert.match(item.detail, /HTTP 429 · Vertex AI HTTP 429 · #deadbeef-123.*未取得可核实的上游原因.*不自动重发/);
         if (value === '25') {
-            assert.match(item.detail, /建议至少等待 25 秒/);
-            assert.match(item.text, /建议至少等待 25 秒，可能已计费，勿重复提交。#E/);
+            assert.match(item.detail, /Retry-After：25 秒/);
+            assert.match(item.text, /HTTP 429 接口返回错误，可能已计费，勿重复提交。#E/);
         }
         assert.doesNotMatch(item.text, /deadbeef|秒后重查/);
     }

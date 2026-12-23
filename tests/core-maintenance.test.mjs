@@ -39,7 +39,7 @@ const waitTimers = () => new Promise(resolve => setTimeout(resolve, 20));
 
 function streamFixture() {
     return fixture('scripts/sse-stream.js', 'NOT_PRIMARY EventSourceStream getDelay parseStreamData SmoothEventSourceStream getEventSourceStream readEventSource', {
-        power_user: {}, createStreamCheck, document: { hasFocus: () => false },
+        power_user: {}, createStreamCheck, providerReason: diagnostics.providerReason, document: { hasFocus: () => false },
     }, 'EventSourceStream SmoothEventSourceStream read:()=>readEventSource');
 }
 
@@ -177,7 +177,7 @@ test('integration: simulated Kobold fetch → SSE → stream processor, completi
             if (cancel && event === 'STREAM_TOKEN_RECEIVED') processor.onStopStreaming();
         } });
         const { generateKoboldWithStreaming } = fixture('scripts/kai-settings.js', 'generateKoboldWithStreaming', {
-            getRequestHeaders: noop, readEventSource: streamFixture().read(),
+            ...diagnostics, getRequestHeaders: noop, readEventSource: streamFixture().read(),
             fetchGeneration: async (_url, { signal }) => {
                 assert.equal(signal, processor.abortController.signal);
                 return new Response(new ReadableStream({ start(controller) {
@@ -904,7 +904,7 @@ function completion(transport, { stream = false, check = async () => true, sourc
         return transport(url, init);
     } };
     const { installGenerationGuard } = fixture('scripts/util/generation-guard.js', 'paid status save installGenerationGuard', {
-        window, location, document: { baseURI: location.href },
+        readErrorBody: diagnostics.readErrorBody, window, location, document: { baseURI: location.href },
     }, 'installGenerationGuard');
     installGenerationGuard({ check, notice: notify, unknown: () => notify('unknown') });
     const { fetchGeneration } = fixture('script.js', 'fetchGeneration', {
@@ -950,16 +950,16 @@ test('Chat Completion: native same-origin Vertex evidence, proxy remapping, Retr
     let previous;
     for (const [local, upstream, retry, expected, code, source] of [
         [400, '401', '12', /HTTP 400 · Vertex AI HTTP 401/, 401],
-        [400, '429', '12', /Vertex AI HTTP 429.*限流或配额不足.*至少等待 12 秒.*未自动重发/, 429],
+        [400, '429', '12', /Vertex AI HTTP 429.*Retry-After：12 秒.*不自动重发/, 429],
         [409, '409', '12', /Vertex AI HTTP 409.*可能已计费/, 409],
-        [429, null, new Date(now + 23000).toUTCString(), /至少等待 23 秒/],
+        [429, null, new Date(now + 23000).toUTCString(), /Retry-After：23 秒/],
         [429, '401', '12', /HTTP 429 · Vertex AI HTTP 401/, 401],
-        [400, '429', new Date(now - 1000).toUTCString(), /请稍后再试或检查项目配额/, 429],
-        [400, '429', '0', /请稍后再试或检查项目配额/, 429],
-        [400, '429', '-5', /请稍后再试或检查项目配额/, 429],
-        [400, '429', '99999999999999999999', /请稍后再试或检查项目配额/, 429],
-        [400, '429', '2029-01-01', /请稍后再试或检查项目配额/, 429],
-        [400, '429', 'private 2040', /请稍后再试或检查项目配额/, 429],
+        [400, '429', new Date(now - 1000).toUTCString(), /未取得可核实的上游原因/, 429],
+        [400, '429', '0', /Retry-After：0 秒/, 429],
+        [400, '429', '-5', /未取得可核实的上游原因/, 429],
+        [400, '429', '99999999999999999999', /未取得可核实的上游原因/, 429],
+        [400, '429', '2029-01-01', /未取得可核实的上游原因/, 429],
+        [400, '429', 'private 2040', /未取得可核实的上游原因/, 429],
         [400, '429 private', '12', /HTTP 400 · #/],
         [400, '999', '12', /HTTP 400 · #/],
         [400, '429', '12', /HTTP 400 · #/, undefined, 'openai'],
@@ -970,11 +970,13 @@ test('Chat Completion: native same-origin Vertex evidence, proxy remapping, Retr
         const p = completion((url, init) => fetch(new URL(url, location), init), { location, source });
         await assert.rejects(p.send(), err => err.message === latestFailure().text);
         const effective = code ?? local;
-        const cause = effective === 429 ? 'Vertex AI 限流或配额不足' : effective === 401 ? '身份验证失败' : '接口返回错误';
-        const wait = retry === '12' ? '建议至少等待 12 秒' : retry === new Date(now + 23000).toUTCString() ? '建议至少等待 23 秒' : '请稍后再试或检查项目配额';
-        const item = oneNotice(p, `HTTP ${effective} ${cause}`, expected, effective === 429 ? `${wait}，可能已计费，勿重复提交` : undefined);
+        const item = oneNotice(p, `HTTP ${effective} 接口返回错误`, expected);
+        assert.doesNotMatch(item.text + item.detail, /限流|配额|身份验证失败/);
         assert.ok(item.detail.includes(`HTTP ${local} · ${code ? `Vertex AI HTTP ${code} · ` : ''}#deadbeef-123`));
-        if (effective === 429) assert.match(item.detail, /Vertex AI 限流或配额不足.*未自动重发/);
+        if (effective === 429) {
+            assert.match(item.detail, /未取得可核实的上游原因.*不自动重发/);
+            assert.equal(item.retry, ['0', '12'].includes(retry) ? Number(retry) : retry === new Date(now + 23000).toUTCString() ? 23 : undefined);
+        }
         assert.deepEqual([item.status, item.upstreamStatus, item.requestId], [local, code, 'deadbeef-123']);
         if (previous && previous.upstreamStatus !== code) assert.notEqual(previous.id, item.id);
         if (effective !== 429) assert.doesNotMatch(item.text + item.detail, /限流|等待|配额/);

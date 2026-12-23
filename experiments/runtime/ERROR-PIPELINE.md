@@ -51,14 +51,22 @@ const text = SillyTavern.getContext().runtimeErrors?.report({
 
 - `Generate` 为本次非流式文本请求保存 `onResponse` 证据。Kobold、Text Completion、NovelAI 在解析 JSON 前交出原生响应；失败仍按原方式抛出 JSON 或解析异常，不能将异常当作响应、保存回执或可展示的文案。HTTP 非成功为 `generation/response/http`；成功状态下的解析异常为 `format`，业务失败为 `failed`。HTTP 429 提示核对配额和频率，不证明没有计费。提示保留下载本次输入的入口。独立调用 `sendGenerationRequest` 不会自动弹出这条主聊天提示。
 - Kobold 非流式 `/generate` 在收到上游响应时记录 `upstream` 状态与耗时。仅把上游 HTTP 429 作为本地 429 返回；其他上游 HTTP 失败仍按原接口返回 400（包括 401），5xx 保留未知结果标记。响应中的原有 `error.message` 仅供兼容程序调用，不用于分类、展示或诊断。任务管理可按同一个请求号核对本地和上游状态。
-- 请求保护器原有的维护、协议、重放与未确认分支仍然生效。只有本次请求的所有者在 `onGuardFailure` 同步返回 `true` 才接管提示。模型 POST 前的保护检查失败标 `check/not_sent`；既有维护、版本拒绝分别使用 `maintenance`、`protocol`。已进入派发而未收到响应时按 `dispatch/unknown` 处理，不按异常文本判断。无证据时不补状态码、编号或拒绝结论。保存等待、版本冲突等本地拒绝按对象身份保留原有固定提示；取消不记失败。其他流式适配器和 Horde 未统一改造，不承诺提供其内部响应的状态码。
+- 请求保护器原有的维护、协议、重放与未确认分支仍然生效。只有本次请求的所有者在 `onGuardFailure` 同步返回 `true` 才接管提示。模型 POST 前的保护检查失败标 `check/not_sent`；既有维护、版本拒绝分别使用 `maintenance`、`protocol`。已进入派发而未收到响应时按 `dispatch/unknown` 处理，不按异常文本判断。无证据时不补状态码、编号或拒绝结论。保存等待、版本冲突等本地拒绝按对象身份保留原有固定提示；取消不记失败。Text Completion、NovelAI 和 Kobold 的流式握手失败也交给本次生成处理；已建立的这三类流在错误帧或中断时按本次响应报告给流处理器，不从帧内推断 HTTP。Horde 不承诺提供内部状态码。
 - 向量库列表、写入、导入使用插件阶段 `database`，集合、单条和批量删除使用 `deletion`。只把本次原生 XHR 交给桥，不读 `responseText`、`statusText` 或任意异常文字生成提示。列表失败不推断计费，删除 `unconfirmed` 请核对数据库，可能调用模型的写入用 `unknown`。旧宿主没有桥时只显示固定操作、原因与核对提示，无可靠编号不展示编号。上层用 `reportDatabaseFailure` 按异常身份避免重复弹窗；不把捕获的错误再拼接到提示上。`/query` 的原有不可重试和取消语义不变。
+
+## 已确认失败的上游原因
+
+- 托管 Anima 自动状态仅在同源 `/api/plugins/anima-rag/proxy/status` 的失败响应上核对上游状态与规范投影，仍返回固定失败正文。未托管的转发、旧版插件及无证据的本地失败不由此推断原因。
+
+- 主生成在本次 HTTP 失败、显式业务错误或 SSE 错误事件上调用 `public/scripts/util/provider-reason.js` 的 `providerReason(value)`。只识别固定字段、完整的中英文短句、业务码及已知模板（如无可用渠道，丢弃模型名、分组及供应商请求号）；只返回冻结的 `{ message?, code?, explanation }` 或 `undefined`。不搜索任意文本，不解析异常，不从 HTTP 数字推断业务码。成功回复、工具参数和普通消息不走这个分支。状态、计费、重试、授权和保存仍由原流程决定。
+- 生成代理兼容旧响应体及状态映射。`X-ST-Provider-Status` 是本次失败的上游 HTTP（含明确业务失败的 2xx）或 `local`（本地异常）。`X-ST-Provider-Error` 仅为 `encodeURIComponent(JSON.stringify({ message, code }))` 的白名单投影，无原始包；同源原生响应到达页面后再次校验。同源接口的错误正文和 HTTP 状态短语本身不能证明上游来源；没有证据头时不使用本地包装中的文字。仅旧版 Vertex 代理附带有效专用状态头时可识别原样转发的错误正文。已建立的流只在显式错误帧或适配器原有的错误分支提取原因。没有上游码时不补造。失败正文按实际字节最多读取 16 KiB，读取预算 500 毫秒；取消、超限、超时或截断丢弃片段。读取前单独保存上游 HTTP 和有效等待值；正文读取失败不抹去这两项。已解析的显式错误也按序列化后 16 KiB 的上限过滤。正常响应没有新增读取和超时。旧接口仍可能返回不适合展示的程序错误。
+- 短提示示例：「上游：余额不足。勿重复提交。#E3」。详情保留本地和上游 HTTP、请求号、业务码、中文解释、有效的 429 `Retry-After` 秒数及原有用量核对提醒。不同短句、码或等待值不合并。没有可核实的原因时沿用本地诊断并在详情标明缺失。`runtimeErrors.report` 不接收自报原因文字、错误对象或请求头。
 
 ## Chat Completion 专用请求（包括 Vertex AI）
 
 - `sendOpenAIRequest` 按本次请求的 `chat_completion_source` 识别 Vertex AI。`generation/response` 的 `HTTP n` 是浏览器收到的本地状态，包括 200。仅宿主 Vertex 请求（`vertex: true`）的同源原生 Fetch 错误响应接受 `X-SillyTavern-Vertex-Status` 的单个三位 400–599 值，另记 `upstreamStatus`，显示 `Vertex AI HTTP n`。代理会把上游 401 映射为本地 400；不能反推。上游响应体即使含有同名维护或版本码也不据此认定本地拒绝。正文、异常、插件自报字段和 SSE 数据都不是上游状态证据。
-- 以有效上游码为先，缺失时仅按本地 429 保留 Vertex AI 限流提示，不补造上游码。`Retry-After` 只显示正安全整数秒或未来标准 GMT HTTP 日期换算的向上取整秒数；无效、过期或缺失则提示核对配额。没有倒计时、重发或新增取消。HTTP 失败、200 显式错误对象、流错误或解析失败都不是未计费证明。
-- 派发前保护器检查失败是 `check/not_sent`；保护器识别的维护、协议拒绝仍为 `rejected`，重放、未确认和派发后断网保持 `unknown`。本地保存拒绝、目标变化和取消保留原处理。主聊天由本轮 `Generate` 或流处理器显示一次；直接调用和连接测试各自显示，不把原始异常拼进提示。异常仍可传给程序调用者，尤其解析异常可能包含正文，不能直接展示。`readEventSource` 和终止、工具完整性规则不变；显式错误或流中断为 `failed` 原因，JSON 语法错误为 `format`，结果仍未知。
-- 内置 `/genraw` 由 `sendOpenAIRequest` 直接提示，`/gen` 由 `Generate` 接管。专用请求报告时标记 `chatCompletion: true`，两个命令在最终捕获处用 `hasChatCompletionNotice(error)` 按同一异常对象识别通知归属，不再输出原异常或追加 API 提示。标记仅在本页弱引用中，不随历史合并传给另一异常；不依赖当前 API、错误文字或最近记录。命令仍返回空串、释放按钮并清理临时停止字符串。其他 API 的命令错误处理不变。
+- 没有安全上游原因时，只显示已知状态，并在详情注明未取得可核实的上游原因，不从 429 断言限流或配额不足。`Retry-After` 只显示非负安全整数秒或未来标准 GMT HTTP 日期换算的向上取整秒数；无效、过期或缺失不推测等待时间。没有倒计时、重发或新增取消。HTTP 失败、200 显式错误对象、流错误或解析失败都不是未计费证明。
+- 派发前保护器检查失败是 `check/not_sent`；保护器识别的维护、协议拒绝仍为 `rejected`，重放、未确认和派发后断网保持 `unknown`。本地保存拒绝、目标变化和取消保留原处理。主聊天由本轮 `Generate` 或流处理器显示一次；直接调用和连接测试各自显示，不把原始异常拼进提示。异常仍可传给程序调用者，尤其解析异常可能包含正文，不能直接展示。`readEventSource` 可在终止前交出白名单原因，终止、工具完整性规则不变；显式错误或流中断为 `failed` 原因，JSON 语法错误为 `format`，结果仍未知。
+- 内置 `/genraw` 由 `sendOpenAIRequest` 直接提示，`/gen` 由 `Generate` 接管。专用请求报告时标记 `chatCompletion: true`，两个命令在最终捕获处用 `hasChatCompletionNotice(error)` 按同一异常对象识别通知归属，不再输出原异常或追加 API 提示。标记仅在本页弱引用中，不随历史合并传给另一异常；不依赖当前 API、错误文字或最近记录。命令仍返回空串、释放按钮并清理临时停止字符串。文本生成的 `/gen` 按原异常身份跳过已处理的通知；`/genraw` 通过本次调用的 `onTextFailure` 取得安全提示，直接调用 `generateRawData` 不因文本错误增加弹窗。
 - 未统一处理丢失异常身份的包装或非对象拒绝、`/sysgen` 等经过通用脚本解释器的错误、自动选择背景及内置扩展自己的二次提示（例如图像生成扩展生成绘图提示词时另行展示异常）。这些调用方仍可能显示原始异常或重复提示。
-- 范围不包括进入该函数前的通用存活检查、参数和扩展钩子、`custom-request.js` 独立服务、其他适配器、后台任务自身的通知及第三方调用者另行显示的异常。没有增加供应商响应结构的全面校验。测试只使用源码提取、合成响应及回环服务器，不代表浏览器实测、真实 Vertex AI 请求、计费回执或生产验证。
+- 范围不包括进入该函数前的通用存活检查、参数和扩展钩子、`custom-request.js` 独立服务、其他适配器、后台任务自身的通知及第三方调用者另行显示的异常。没有增加供应商响应结构的全面校验。`tests/anima-provider-reason.test.mjs` 需要相邻的 `../anima-rag`（含依赖）与 `../Anima-Memory-System` 工作树。Chrome 回环测试覆盖 Kobold 错码与本页提示、面板和服务器诊断的对应关系；不代表真实 Vertex AI 请求、计费回执或生产验证。

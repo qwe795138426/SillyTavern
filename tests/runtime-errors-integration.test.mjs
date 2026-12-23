@@ -393,8 +393,8 @@ test('non-streaming transport keeps HTTP evidence even for non-JSON bodies, and 
             assert.throws(() => ui.onError(error), e => e === error);
             assert.deepEqual(ui.steps, ['unblock']);
             assert.equal(ui.messages[0], latest().text + ' 点击此提示下载本次输入的文本副本。');
-            assert.match(latest().text, /HTTP 429.*请求受限.*可能已计费，勿重复提交。#E\d+$/);
-            assert.match(latest().detail, /HTTP 429.*核对配额和频率.*可能已计费.*核对用量.*任务管理 #E/);
+            assert.match(latest().text, /HTTP 429.*接口返回错误.*可能已计费，勿重复提交。#E\d+$/);
+            assert.match(latest().detail, /HTTP 429.*未取得可核实的上游原因.*可能已计费.*核对用量.*任务管理 #E/);
             assert.doesNotMatch(ui.messages[0], /private|<img|deadbeef|尚未派发/);
             return true;
         });
@@ -452,7 +452,7 @@ test('generation guard delegates a single notice only to its owner, keeping lega
             if (!status) throw failure;
             return Response.json({ error: { code, message: poison } }, { status });
         } };
-        const install = evaluate({ window, location, document: { baseURI: location.href } }, body(host('util/generation-guard')) + '\nreturn installGenerationGuard;');
+        const install = evaluate({ readErrorBody: diagnostics.readErrorBody, window, location, document: { baseURI: location.href } }, body(host('util/generation-guard')) + '\nreturn installGenerationGuard;');
         install({ check: async () => true, notice: text => notices.push(text), unknown: () => notices.push('unknown') });
         for (const owned of [true, false]) {
             const request = window.fetch('/api/backends/kobold/generate', { method: 'POST',
@@ -530,7 +530,7 @@ test('Generate: both Chat Completion entry points hand one safe notice to the ow
                 assert.equal(error.message, item.text);
                 assert.throws(() => p.onError(error), e => e === error);
                 assert.deepEqual(p.messages, [item.text + ' 点击此提示下载本次输入的文本副本。']);
-                assert.match(item.text, /生成.*HTTP 502.*网关响应异常.*可能已计费，勿重复提交。#E\d+$/);
+                assert.match(item.text, /生成.*HTTP 502.*接口返回错误.*可能已计费，勿重复提交。#E\d+$/);
                 assert.match(item.detail, /生成.*HTTP 502.*可能已计费.*核对用量.*任务管理 #E/);
                 assert.doesNotMatch(item.text, /private|<img|https?:/);
                 assert.equal(diagnostics.reportRuntimeError({ component: 'generation', stage: 'check', reason: 'failed', outcome: 'failed', error }), item);
@@ -585,7 +585,7 @@ for (const command of ['generateRawCallback', 'generateCallback']) {
                 return new Response(poison);
             } };
             const document = { baseURI: location.href, getElementById: () => ({ value: '' }) };
-            const install = evaluate({ window, location, document }, body(host('util/generation-guard')) + '\nreturn installGenerationGuard;');
+            const install = evaluate({ readErrorBody: diagnostics.readErrorBody, window, location, document }, body(host('util/generation-guard')) + '\nreturn installGenerationGuard;');
             install({ notice: notify, unknown: notify, check: async (_, handled) => {
                 checks++;
                 if (mode !== 'preflight') return true;
@@ -887,4 +887,53 @@ for (const group of [true, false]) test(`late ${group ? 'group' : 'solo'} result
     assert.deepEqual(calls, [group ? '/api/chats/group/save' : '/api/chats/save']);
     assert.deepEqual([api.saving(), session.pending, session.saveUnknown], [false, undefined, true]);
     assert.deepEqual([notices, diagnostics.recentRuntimeErrors()], [[], [fresh]]);
+});
+
+test('text completion /gen and /genraw own response errors without logging the programmatic rejection or resending', async () => {
+    const success = generate.body.body.find(n => n.id?.name === 'onSuccess');
+    const onSuccess = script.slice(success.start, success.end);
+    for (const command of ['generateCallback', 'generateRawCallback']) {
+        for (const mode of ['wrapper', 'http', 'hanging']) {
+            if (mode === 'hanging' && command !== 'generateRawCallback') continue;
+            const logs = [], messages = [], errors = [];
+            const controller = new AbortController();
+            let posts = 0, cancelled = 0;
+            const notify = text => messages.push(text);
+            const scope = { ...diagnostics, main_api: 'textgenerationwebui', type: 'quiet', abortController: controller, generationController: controller,
+                chatFailure: undefined, ownerProcessor: null, streamingProcessor: null, background: null, textareaText: '', guardReason: undefined,
+                preflightFailed: false, assertTarget: noop, unblockGeneration: noop, getGenerateUrl: noop, getRequestHeaders: noop,
+                document: { getElementById: noop }, eventSource: { emit: noop, on: noop, removeListener: noop }, event_types: {},
+                createRawPrompt: () => '', amount_gen: 5, getTextGenGenerationData: () => ({}), TempResponseLength: { restore: noop },
+                toastr: { warning: notify, error: notify }, console: { error: (...args) => logs.push(args.map(String)) }, t: String.raw,
+                $: () => ({ val: () => [{ dispatchEvent: noop }] }), resolveVariable: noop, isTrueBoolean: noop, isFalseBoolean: noop,
+                setEphemeralStopStrings: noop, flushEphemeralStoppingStrings: noop,
+                reportRuntimeError(input) { errors.push(input.error); return diagnostics.reportRuntimeError(input); },
+                fetch: async () => {
+                    posts++;
+                    if (mode === 'hanging') return new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 429 });
+                    return mode === 'wrapper' ? Response.json({ error: true, response: poison }) : Response.json({ message: poison }, { status: 403 });
+                } };
+            const run = evaluate(scope, `${generationCode}\n${handlers}\n${quietCode}\n${commandCode}\n${onSuccess}
+                let modelResponse, responseReason;
+                function Generate(type) {
+                    return sendGenerationRequest(type, {}, { onResponse(response) {
+                        modelResponse = response;
+                        responseReason = response.ok ? 'format' : 'http';
+                    } }).then(onSuccess, onError);
+                }
+                return ${command};`);
+            assert.equal(await run({}, 'synthetic'), '');
+            assert.equal(posts, 1);
+            assert.equal(cancelled, Number(mode === 'hanging'));
+            assert.equal(errors.length, 1);
+            if (mode === 'hanging') assert.ok(errors[0] instanceof SyntaxError);
+            else if (mode === 'wrapper') assert.equal(errors[0].message, 'Generation failed');
+            else assert.equal(errors[0].message, poison);
+            assert.equal(diagnostics.runtimeErrorFor(errors[0]), latest());
+            assert.deepEqual(messages, [latest().text]);
+            assert.match(messages[0], /#E\d+$/);
+            assert.deepEqual(logs, []);
+            assert.doesNotMatch(JSON.stringify([messages, diagnostics.recentRuntimeErrors()]), /private-key|<img|https?:/);
+        }
+    }
 });

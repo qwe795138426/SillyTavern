@@ -1,4 +1,6 @@
+import { isProviderReason, providerReason, readErrorBody } from './util/provider-reason.js';
 import { scheduleBackgroundPoll } from './util/background-polling.js';
+export { providerReason, readErrorBody };
 
 // Page-local diagnostics. Never render exception fields, stringify inputs or keep responses.
 const components = { service: '服务', hosting: '自动状态托管', background: '后台任务', tasks: '任务管理', save: '聊天保存', generation: '生成', plugin: '插件报告' };
@@ -30,15 +32,91 @@ const capacity = 32, mergeMs = 5000;
 const history = [];
 const listeners = new Set();
 const causes = new WeakMap();
+const responseOrigins = new WeakMap();
 let serial = 0;
 const known = (table, key) => typeof key === 'string' && Object.hasOwn(table, key);
 
+/**
+ * Preserve the non-streaming JSON rejection without trusting the local body as provider evidence.
+ * @param {Response} response This operation's failed response
+ * @param {AbortSignal} signal Owner cancellation
+ * @returns {Promise<any>} Original parsed error, or a JSON parse rejection
+ */
+export async function readGenerationError(response, signal) {
+    const body = await readErrorBody(response.body, signal, { propagate: true });
+    signal?.throwIfAborted();
+    return JSON.parse(body ?? '');
+}
+
+/**
+ * Let Generate own the failed stream handshake, or notify a standalone caller.
+ * @param {Response} response Failed response, before the SSE reader starts
+ * @param {AbortSignal} signal Caller cancellation
+ * @param {{onResponse?:Function}} options Operation callbacks
+ * @param {Function} ownsScope Original page scope
+ * @param {string} title Existing adapter title
+ * @returns {Promise<string>} Bounded text for the legacy programmatic exception only
+ */
+export async function readStreamFailure(response, signal, options, ownsScope, title) {
+    let delivered = false;
+    try {
+        if (typeof options.onResponse === 'function') {
+            options.onResponse(response);
+            delivered = true;
+        }
+    } catch { /* Use the standalone fallback, preserving the original rejection. */ }
+    let text, error;
+    try {
+        text = await readErrorBody(response.body, signal, { propagate: true });
+        signal?.throwIfAborted();
+    } catch (cause) {
+        error = cause;
+        throw cause;
+    } finally {
+        if (!signal?.aborted && !delivered && ownsScope()) {
+            const item = reportRuntimeError({ component: 'generation', stage: 'response', reason: 'http', outcome: 'unknown', response, error });
+            try { if (item) toastr.error(item.text, title); } catch { /* Preserve the original rejection. */ }
+        }
+    }
+    return text ?? '';
+}
+
+/**
+ * Keep the adapter's original rejection, but give the owning processor only safe text.
+ * @param {Function} streamData Adapter iterator factory
+ * @param {Response} response Established stream
+ * @param {AbortSignal} signal Owner cancellation
+ * @param {{onChatFailure?:Function}} options Operation callbacks
+ * @param {Function} ownsScope Original page scope
+ * @param {string} title Existing adapter title
+ * @returns {Function} Stream factory
+ */
+export function observeGenerationStream(streamData, response, signal, options, ownsScope, title) {
+    return async function* () {
+        let provider;
+        try {
+            yield* streamData(value => { provider = value; });
+        } catch (error) {
+            if (!signal?.aborted && ownsScope()) {
+                const item = reportRuntimeError({ component: 'generation', stage: 'response', outcome: 'unknown',
+                    reason: error instanceof SyntaxError ? 'format' : 'failed', response, error, provider });
+                try {
+                    if (item && options.onChatFailure) options.onChatFailure(item.text);
+                    else if (item) toastr.error(item.text, title);
+                } catch { /* Preserve the stream rejection. */ }
+            }
+            throw error;
+        }
+    };
+}
+
 // Never shorten a valid server deadline to fit a browser timer.
-function retrySeconds(header) {
+function retrySeconds(header, allowZero = false) {
     if (!header) return;
     if (/^\d+$/.test(header)) {
         const seconds = Number(header);
-        return Number.isSafeInteger(seconds) ? seconds || undefined : Infinity;
+        if (!Number.isSafeInteger(seconds)) return Infinity;
+        return seconds || allowZero ? seconds : undefined;
     }
     const date = new Date(header);
     if (date.toUTCString() !== header) return;
@@ -46,8 +124,19 @@ function retrySeconds(header) {
     return seconds > 0 ? seconds : undefined;
 }
 
+function animaStatusReason(status, header) {
+    if (header('X-ST-Provider-Status') !== String(status)) return;
+    const encoded = header('X-ST-Provider-Error');
+    if (!encoded || encoded.length > 1024) return;
+    try {
+        // Require exactly the host projection, not a nested provider body or caller fields.
+        const provider = providerReason(JSON.parse(decodeURIComponent(encoded)));
+        if (provider && encoded === encodeURIComponent(JSON.stringify({ message: provider.message, code: provider.code }))) return provider;
+    } catch { /* Invalid evidence leaves the original HTTP diagnosis intact. */ }
+}
+
 // The bridge accepts a native Fetch or XHR response, not caller-supplied status codes or IDs.
-function metadata(response, plugin, vertex, list = false) {
+function metadata(response, plugin, vertex, list = false, generation = false, animaStatus = false) {
     if (!response) return {};
     try {
         const xhr = typeof XMLHttpRequest !== 'undefined' && response instanceof XMLHttpRequest;
@@ -60,16 +149,33 @@ function metadata(response, plugin, vertex, list = false) {
         const id = xhr ? prototype.getResponseHeader.call(response, 'X-ST-Request-Id') : Headers.prototype.get.call(read('headers'), 'X-ST-Request-Id');
         const requestId = local && /^[a-f0-9]{8}-[a-f0-9]{3}$/.test(id) ? id : undefined;
         const result = { status: status >= 100 && status <= 599 ? status : undefined, requestId };
+        if (animaStatus && local && status >= 400 && status <= 599 && url === `${globalThis.location.origin}/api/plugins/anima-rag/proxy/status`) {
+            const header = name => xhr ? prototype.getResponseHeader.call(response, name) : Headers.prototype.get.call(read('headers'), name);
+            result.provider = animaStatusReason(status, header);
+            if (result.provider) result.upstreamStatus = status;
+        }
         if (list && local && !xhr && status >= 400) {
             result.wait = retrySeconds(Headers.prototype.get.call(read('headers'), 'Retry-After'));
         }
-        if (vertex && local && !xhr && status >= 400) {
+        if (generation && local && !xhr) {
+            const header = name => Headers.prototype.get.call(read('headers'), name);
+            const upstream = header('X-ST-Provider-Status');
+            if (/^[245]\d{2}$/.test(upstream)) {
+                result.upstreamStatus = Number(upstream);
+                const encoded = header('X-ST-Provider-Error');
+                if (encoded && encoded.length <= 1024) {
+                    try { result.provider = providerReason(JSON.parse(decodeURIComponent(encoded))); } catch { /* Invalid evidence. */ }
+                }
+            }
+            result.localFailure = upstream === 'local';
+        }
+        if ((generation || vertex) && local && !xhr) {
             const header = name => Headers.prototype.get.call(read('headers'), name);
             const upstream = header('X-SillyTavern-Vertex-Status');
-            if (/^[45]\d{2}$/.test(upstream)) result.upstreamStatus = Number(upstream);
+            if (vertex && status >= 400 && /^[45]\d{2}$/.test(upstream)) result.upstreamStatus = Number(upstream);
             if ((result.upstreamStatus ?? status) === 429) {
-                const delay = retrySeconds(header('Retry-After'));
-                result.rateLimit = Number.isSafeInteger(delay) && delay > 0 ? '建议至少等待 ' + delay + ' 秒' : '请稍后再试或检查项目配额';
+                const delay = retrySeconds(header('Retry-After'), true);
+                if (Number.isSafeInteger(delay)) result.retry = delay;
             }
         }
         return result;
@@ -92,12 +198,19 @@ const maxTimerSeconds = Math.floor(0x7fffffff / 1000);
 const transientStatus = new Set([408, 429, 500, 502, 503, 504, 524]);
 const subjects = { status: '状态接口', summary: '总结接口', list: '任务列表', cancel: '取消任务', review: '人工核对', recover: '恢复', start: '开始回执', claim: '认领', commit: '提交' };
 
-function describe({ component, stage, reason, outcome, status, upstreamStatus, id }, rateLimit, read, wait) {
+function describe({ component, stage, reason, outcome, status, upstreamStatus, id, provider }, read, wait) {
+    if (provider) {
+        const { message, code, explanation } = provider;
+        const label = `上游：${message ?? explanation}`;
+        const text = `${label}。${['unknown', 'unconfirmed'].includes(outcome) ? '勿重复提交。' : ''}#${id}`;
+        const hint = [label, code && `业务码：${code}`, message && message !== explanation && explanation].filter(Boolean).join(' · ');
+        return { text, hint, result: outcomes[outcome], suggestion: '不自动重发' };
+    }
     const code = upstreamStatus ?? status;
     const subject = component === 'save' || component === 'generation' ? components[component]
         : subjects[stage] ?? (component === 'plugin' ? stages[stage] : components[component]);
-    const hint = rateLimit ? `Vertex AI 限流或配额不足（429）。${rateLimit}。已停止本次生成，未自动重发。` : reason === 'http' && httpHints.get(code) || reasons[reason];
-    const cause = rateLimit ? 'Vertex AI 限流或配额不足' : reason === 'worldbook' ? '状态已保存，世界书同步未确认' : hint.split('，')[0];
+    const hint = reason === 'http' && !(component === 'generation' && stage === 'response' && outcome === 'unknown') && httpHints.get(code) || reasons[reason];
+    const cause = reason === 'worldbook' ? '状态已保存，世界书同步未确认' : hint.split('，')[0];
     const prefix = [component === 'plugin' && !['status', 'summary'].includes(stage) && components.plugin, subject, code && code >= 400 && `HTTP ${code}`, cause].filter(Boolean).join(' ');
     let result = component === 'save' && outcome === 'not_sent' ? '本次写入未发送' : outcomes[outcome];
     let advice = outcome === 'unknown' ? '可能已计费，勿重复提交' : outcome === 'unconfirmed' ? '结果未知，勿重复提交'
@@ -109,7 +222,6 @@ function describe({ component, stage, reason, outcome, status, upstreamStatus, i
     if (component === 'generation' && outcome === 'not_sent' && ['save_wait', 'save_unknown'].includes(reason)) {
         advice = '未发送生成请求，请核对聊天，勿重复发送';
     }
-    if (rateLimit) advice = `${rateLimit}，${advice}`;
     let delayMs, retain = false;
     if (read) {
         retain = reason === 'network' || reason === 'timeout' || (reason === 'http' && transientStatus.has(status));
@@ -140,26 +252,43 @@ function record(input, plugin, read = undefined) {
         if (outcome === 'unknown' && (component === 'save' || component === 'tasks' || stage === 'deletion')) outcome = 'unconfirmed';
         const error = !plugin && input.error;
         const previous = !read && runtimeErrorFor(error);
-        if (previous) return previous;
+        // One exception object can be shared by independent failed transports.
+        if (previous && (!input.response || component !== 'generation' || stage !== 'response' || responseOrigins.get(input.response) === previous.id)) return previous;
         const chatCompletion = !plugin && component === 'generation' && input.chatCompletion === true;
         const vertex = !plugin && component === 'generation' && input.vertex === true;
-        const { status, requestId, upstreamStatus, rateLimit, wait } = metadata(input.response, plugin, vertex, !!read);
+        const generation = component === 'generation' && stage === 'response' && !read;
+        const animaStatus = plugin && stage === 'status' && reason === 'http' && outcome === 'unknown';
+        const { status, requestId, upstreamStatus, wait, retry, provider: confirmed, localFailure } = metadata(input.response, plugin, vertex, !!read, generation, animaStatus);
         // The guard recognizes local refusal codes in 409/503 JSON. A forwarded
-        // Vertex body with the same fields cannot establish a local refusal.
-        if (upstreamStatus && (reason === 'maintenance' || reason === 'protocol')) {
+        // provider body with the same fields cannot establish a local refusal.
+        if (upstreamStatus >= 400 && (reason === 'maintenance' || reason === 'protocol')) {
             reason = 'http';
             outcome = 'unknown';
         }
+        let provider = animaStatus ? confirmed : undefined;
+        if (generation && status && !localFailure && outcome === 'unknown' && (reason === 'failed' || reason === 'unknown' || reason === 'http' && status >= 400)) {
+            provider = confirmed;
+            // Only the legacy Vertex proxy forwarded a failed body verbatim with a trusted status.
+            // Other local HTTP errors (including Express status phrases) are not supplier replies.
+            if ((status >= 200 && status < 300 && !upstreamStatus) || (vertex && status >= 400 && upstreamStatus >= 400)) {
+                const evidence = input.provider;
+                if (isProviderReason(evidence)) provider ??= evidence;
+            }
+        }
         const time = Date.now();
         const index = read ? -1 : history.findIndex(item => !item.action && item.vertex === vertex && time - item.time < mergeMs && item.component === component && item.stage === stage
+            && (!generation || requestId || input.response && responseOrigins.get(input.response) === item.id)
+            && item.provider?.message === provider?.message && item.provider?.code === provider?.code && item.retry === retry
             && item.reason === reason && item.outcome === outcome && item.status === status && item.upstreamStatus === upstreamStatus && item.requestId === requestId);
         const match = history[index];
         const id = match?.id ?? `E${++serial}`;
-        const fields = { id, time, count: (match?.count ?? 0) + 1, component, stage, reason, outcome, status, requestId, upstreamStatus, vertex };
-        const { text, hint, result, suggestion, delayMs, retain, prefix } = describe(fields, rateLimit, read, wait);
-        const detail = [components[component], stages[stage], status && `HTTP ${status}`, upstreamStatus && `Vertex AI HTTP ${upstreamStatus}`, requestId && `#${requestId}`,
-            hint, result, `任务管理 #${id}`, suggestion].filter(Boolean).join(' · ');
+        const fields = { id, time, count: (match?.count ?? 0) + 1, component, stage, reason, outcome, status, requestId, upstreamStatus, vertex, ...(provider && { provider }), ...(retry !== undefined && { retry }) };
+        const { text, hint, result, suggestion, delayMs, retain, prefix } = describe(fields, read, wait);
+        const detail = [components[component], stages[stage], status && `HTTP ${status}`, upstreamStatus && `${vertex ? 'Vertex AI' : '上游'} HTTP ${upstreamStatus}`, requestId && `#${requestId}`,
+            hint, generation && !provider && outcome === 'unknown' && '未取得可核实的上游原因',
+            retry !== undefined && `Retry-After：${retry} 秒`, result, `任务管理 #${id}`, suggestion].filter(Boolean).join(' · ');
         const item = Object.freeze({ ...fields, text, detail, suggestion, ...(read && { action: 'pending', retries: read.retries, pauses: 0 }) });
+        if (generation && input.response && typeof input.response === 'object') responseOrigins.set(input.response, item.id);
         if (read) Object.assign(read, { item, delayMs, retain, prefix });
         if (match) history.splice(index, 1);
         history.unshift(item);
@@ -175,9 +304,22 @@ function record(input, plugin, read = undefined) {
     }
 }
 
-/** @param {{component:string, stage:string, reason:string, outcome:string, response?:Response, vertex?:boolean, chatCompletion?:boolean, error?:unknown}} input Host evidence */
+/** @param {{component:string, stage:string, reason:string, outcome:string, response?:Response, vertex?:boolean, chatCompletion?:boolean, provider?:object, error?:unknown}} input Host evidence */
 export function reportRuntimeError(input) {
     return record(input, false);
+}
+
+// Quiet text completions keep the same programmatic error, including after a scope change.
+const textNotices = new WeakSet();
+
+/** @param {unknown} error Original rejection handled by Generate */
+export function markTextGenerationNotice(error) {
+    if (error && typeof error === 'object') textNotices.add(error);
+}
+
+/** @param {unknown} error Original rejection caught by a command */
+export function hasTextGenerationNotice(error) {
+    return textNotices.has(error);
 }
 
 /**
