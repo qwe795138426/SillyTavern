@@ -131,7 +131,8 @@ test('stream: reply and tool save failures reject and preserve the downloadable 
         const message = { mes: 'answer', extra: failure ? { tool_invocations: [{ result: 'ok' }] } : {} };
         const snapshot = JSON.stringify(message);
         let click, downloaded;
-        const api = fixture('script.js', 'unconfirmedMessages GenerationSaveError saveGenerationResult', {
+        const api = fixture('script.js', 'unconfirmedMessages GenerationSaveError ChatSaveDeadline saveGenerationResult', {
+            ...diagnostics,
             chat: [message], toastr: { warning: (_text, _title, options) => { click = options.onclick; } },
             download: data => { downloaded = data; },
             saveChatConditional: async ({ beforeGeneration }) => {
@@ -367,7 +368,7 @@ test('chat: out-of-order returns and HTTP failures cannot replace messages or st
     const chat = [], characters = [{ name: 'Test', avatar: 'test.png', chat: 'A' }], loads = [];
     const gate = Promise.withResolvers();
     const { getChat } = fixture('script.js', 'chatLoadCount startChatLoad watchChatLoads chatLoadGeneration loadedChat chatSnapshot ensureSwipes syncMesToSwipe installChat getChat', {
-        isChatLoading: false, reloadAfterChatLoadError: error => { throw error; },
+        invalidateRuntimeScope: noop, isChatLoading: false, reloadAfterChatLoadError: error => { throw error; },
         sha256: identity, chat, characters, this_chid: 0, selected_group: null, unshallowCharacter: noop, getRequestHeaders: noop, chat_metadata: {},
         ensureMessageMediaIsArray: noop, uuidv4: () => 'test', getChatResult: async () => loads.push(chat[0]?.mes),
         eventSource: { emit: noop }, event_types: events, delay: () => new Promise(noop), debounce_timeout: {},
@@ -391,7 +392,7 @@ test('chat: out-of-order returns and HTTP failures cannot replace messages or st
 test('group chat: failed or obsolete load must not trigger fresh chat save', async () => {
     const group = { id: 'g', chat_id: 'A', members: [] };
     const gate = Promise.withResolvers(), saves = [];
-    const { startChatLoad } = fixture('script.js', 'chatLoadCount startChatLoad watchChatLoads', {}, 'startChatLoad');
+    const { startChatLoad } = fixture('script.js', 'chatLoadCount startChatLoad watchChatLoads', { invalidateRuntimeScope: noop }, 'startChatLoad');
     const { getGroupChat } = fixture('scripts/group-chats.js', 'groupChatLoadGeneration groupSaveSession captureGroupSession getGroupSaveSession loadGroupChat getGroupChat', {
         startChatLoad, setChatLoading: noop, reloadAfterChatLoadError: error => { throw error; },
         groups: [group], selected_group: 'g', getCurrentChatId: () => group.chat_id, chat: [], getRequestHeaders: noop,
@@ -673,6 +674,7 @@ test('groups: stale overwrite confirmation cannot send another chat and normal r
         const chat = [{ mes: 'first' }];
         const posted = [], updates = [];
         const { ChatSaveDeadline } = fixture('script.js', 'ChatSaveDeadline', {
+            ...diagnostics,
             fetch: async (_, options) => {
                 posted.push(JSON.parse(options.body));
                 return posted.length === 1 ? { ok: false, status: 400, json: async () => ({ error: 'integrity' }) } : reply({ ok: true });
@@ -906,7 +908,7 @@ function completion(transport, { stream = false, check = async () => true, sourc
     }, 'installGenerationGuard');
     installGenerationGuard({ check, notice: notify, unknown: () => notify('unknown') });
     const { fetchGeneration } = fixture('script.js', 'fetchGeneration', {
-        fetch: window.fetch, chat: [turn], unknownTurns, ChatSaveDeadline: { current: noop }, unknownGeneration: () => notify('unknown'),
+        ...diagnostics, fetch: window.fetch, chat: [turn], unknownTurns, ChatSaveDeadline: { current: noop }, unknownGeneration: () => notify('unknown'),
     });
     const { ToolManager } = fixture('scripts/tool-calling.js', 'ToolManager');
     ToolManager.isToolCallingSupported = () => true;
@@ -922,13 +924,16 @@ function completion(transport, { stream = false, check = async () => true, sourc
         send: (options = {}, signal) => sendOpenAIRequest('quiet', [], signal, { assertTarget: noop, ...options }) };
 }
 
-function oneNotice(p, expected) {
+function oneNotice(p, cause, expectedDetail, advice = '可能已计费，勿重复提交', calls = 1) {
     const item = latestFailure();
     assert.deepEqual(p.messages, [item.text]);
-    assert.match(item.text, /生成.*任务管理 #E\d+/);
-    assert.match(item.text, expected);
+    assert.match(item.id, /^E\d+$/);
+    assert.equal(item.text, `生成 ${cause}，${advice}。#${item.id}`);
+    assert.match(item.detail, /生成.*任务管理 #E\d+/);
+    assert.match(item.detail, expectedDetail);
+    assert.ok(item.detail.includes(`任务管理 #${item.id} · 不自动重发`));
     assert.doesNotMatch(JSON.stringify([p.messages, diagnostics.recentRuntimeErrors()]), /private|<img|https?:|stack:|requires moderation/);
-    assert.equal(p.calls(), 1);
+    assert.equal(p.calls(), calls);
     return item;
 }
 
@@ -964,13 +969,20 @@ test('Chat Completion: native same-origin Vertex evidence, proxy remapping, Retr
         if (upstream) headers['X-SillyTavern-Vertex-Status'] = upstream;
         const p = completion((url, init) => fetch(new URL(url, location), init), { location, source });
         await assert.rejects(p.send(), err => err.message === latestFailure().text);
-        const item = oneNotice(p, expected);
+        const effective = code ?? local;
+        const cause = effective === 429 ? 'Vertex AI 限流或配额不足' : effective === 401 ? '身份验证失败' : '接口返回错误';
+        const wait = retry === '12' ? '建议至少等待 12 秒' : retry === new Date(now + 23000).toUTCString() ? '建议至少等待 23 秒' : '请稍后再试或检查项目配额';
+        const item = oneNotice(p, `HTTP ${effective} ${cause}`, expected, effective === 429 ? `${wait}，可能已计费，勿重复提交` : undefined);
+        assert.ok(item.detail.includes(`HTTP ${local} · ${code ? `Vertex AI HTTP ${code} · ` : ''}#deadbeef-123`));
+        if (effective === 429) assert.match(item.detail, /Vertex AI 限流或配额不足.*未自动重发/);
         assert.deepEqual([item.status, item.upstreamStatus, item.requestId], [local, code, 'deadbeef-123']);
         if (previous && previous.upstreamStatus !== code) assert.notEqual(previous.id, item.id);
-        if ((code ?? local) !== 429) assert.doesNotMatch(item.text, /限流|等待|配额/);
+        if (effective !== 429) assert.doesNotMatch(item.text + item.detail, /限流|等待|配额/);
         previous = item;
     }
 });
+
+const completionCauses = { failed: '操作失败', unknown: '未收到确认', format: '响应格式错误' };
 
 test('Chat Completion: 200 error, quota, malformed JSON and wrapped unknown are not successful replies', async () => {
     const data = { choices: [{ message: { content: 'ok' } }] };
@@ -988,27 +1000,33 @@ test('Chat Completion: 200 error, quota, malformed JSON and wrapped unknown are 
             headers: { 'X-SillyTavern-Vertex-Status': '429', ...(marker && { 'X-ST-Generation-Result': 'unknown' }) },
         }));
         await assert.rejects(p.send(), reason === 'format' ? SyntaxError : Error);
-        const item = oneNotice(p, /HTTP 200.*可能已计费/);
+        const item = oneNotice(p, completionCauses[reason], /HTTP 200.*可能已计费/);
         assert.deepEqual([item.reason, item.upstreamStatus, p.blocked()], [reason, undefined, !!marker]);
-        assert.doesNotMatch(item.text, /429|配额/);
+        assert.doesNotMatch(item.text + item.detail, /429|配额/);
     }
 });
 
 test('Chat Completion: guard owns preflight, rejection, replay and network failures; checks and cancellation retain identity', async () => {
+    const causes = { protocol: '页面版本不兼容', maintenance: '服务器维护中', network: '连接异常' };
+    const fixes = { protocol: '请保留草稿并刷新', maintenance: '请等待维护解除', network: '请检查网络' };
     for (const reason of ['protocol', 'maintenance', 'network']) {
         const p = completion(assert.fail, { check: async (_, handled) => { assert.equal(handled(reason, true), true); return false; } });
         await assert.rejects(p.send(), /Generation unavailable/);
+        oneNotice(p, causes[reason], /检查.*尚未派发/, `尚未派发，${fixes[reason]}`, 0);
         assert.deepEqual([p.calls(), p.messages.length, latestFailure().reason, latestFailure().stage, latestFailure().outcome], [0, 1, reason, 'check', 'not_sent']);
     }
     for (const [status, code, outcome] of [[503, 'maintenance', 'rejected'], [409, 'protocol', 'rejected'], [409, 'replay', 'unknown'], [409, 'unconfirmed', 'unknown']]) {
         const p = completion(() => Response.json({ error: { code: 'generation_' + code, message: unsafe } }, { status }));
         await assert.rejects(p.send());
-        assert.equal(oneNotice(p, outcome === 'rejected' ? /已拒绝/ : /可能已计费/).outcome, outcome);
+        const cause = outcome === 'rejected' ? causes[code] : '接口返回错误';
+        const detail = outcome === 'rejected' ? /已拒绝/ : /可能已计费/;
+        const advice = outcome === 'rejected' ? `已拒绝，${fixes[code]}` : '可能已计费，勿重复提交';
+        assert.equal(oneNotice(p, `HTTP ${status} ${cause}`, detail, advice).outcome, outcome);
     }
     const network = new TypeError(unsafe);
     const p = completion(() => { throw network; });
     await assert.rejects(p.send(), err => err === network);
-    assert.equal(oneNotice(p, /派发.*连接异常.*可能已计费/).status, undefined);
+    assert.equal(oneNotice(p, '连接异常', /派发.*连接异常.*可能已计费/).status, undefined);
     assert.equal(p.blocked(), true);
     const before = latestFailure();
     for (const error of [{ error: { message: unsafe } }, new TypeError(unsafe)]) {
@@ -1037,7 +1055,7 @@ test('Vertex streaming: actual SSE errors reach the processor once; tool-only fi
         processor.generator = await p.send({ onChatFailure: text => { processor.chatFailure = text; } }, processor.abortController.signal);
         await processor.generate();
         assert.equal(processor.interrupted, true);
-        assert.equal(oneNotice(p, /HTTP 200.*可能已计费/).reason, reason);
+        assert.equal(oneNotice(p, completionCauses[reason], /HTTP 200.*可能已计费/).reason, reason);
         assert.deepEqual(seen.slice(-1), ['unlock']);
     }
     const before = latestFailure();

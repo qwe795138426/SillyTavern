@@ -285,7 +285,8 @@ async function probe(page, port) {
         for (let n = 0; n < 2; n++) await statusLogic.triggerStatusUpdate(host.chat.length - 1);
     });
     const manual = await ui('manual status');
-    assert.match(manual.text, /状态.*HTTP 404.*接口地址/);
+    assert.match(manual.text, /状态.*HTTP 404.*接口不存在.*#E\d+/);
+    assert.match(manual.history[0].detail, /状态.*HTTP 404.*接口地址/);
     assert.equal(requests.length, 3);
     assert.equal(new Set(requests.map(r => r.id)).size, 3);
     await page.evaluate(() => {
@@ -322,7 +323,10 @@ async function probe(page, port) {
         const panel = await snapshot(name);
         const dom = await page.locator('#task_panel').innerText();
         assert(!JSON.stringify([dom, panel.history]).includes(marker));
-        for (const item of panel.history) assert(dom.includes(`${item.text} ×${item.count}`));
+        for (const item of panel.history) {
+            assert(dom.includes(`${item.text} ×${item.count}`));
+            assert(dom.includes(item.detail));
+        }
         for (const r of requests) assert(dom.includes(`#${r.id}`) && dom.includes(`HTTP ${r.code}`));
         await shot(name);
         await page.locator('#task_panel').getByText('关闭', { exact: true }).click();
@@ -372,12 +376,15 @@ async function probe(page, port) {
     const final = await tasks('final');
     assert.equal(requests.length, 5);
     clean(generation);
-    assert.match(generation.text, /生成.*HTTP 429.*配额/);
+    assert.match(generation.text, /生成.*HTTP 429.*请求受限/);
+    assert.match(generation.history[0].detail, /生成.*HTTP 429.*配额/);
     assert.equal(generation.history[0].requestId, requests.at(-1).id);
     const item = generation.history[0];
     assert.deepEqual([item.component, item.stage, item.status, item.count], ['generation', 'response', 429, 1]);
     assert.equal(generation.text.split(item.text).length, 2);
-    assert.match(generation.text, /HTTP 429.*任务管理 #E\d+.*下载本次输入/);
+    assert.match(generation.text, /HTTP 429.*#E\d+.*下载本次输入/);
+    assert.match(item.detail, /HTTP 429.*任务管理 #E\d+/);
+    assert(!item.text.includes(item.requestId));
     assert.doesNotMatch(generation.text, /生成未正常完成|文本生成错误|酒馆生成请求结果未知|invalid\.test/);
     assert(final.includes(`#${item.requestId} · 酒馆生成 · HTTP 429`));
     assert.equal(requests.filter(r => r.path.endsWith('/generate')).length, 1);
@@ -395,8 +402,10 @@ async function probe(page, port) {
     log('database routes', database);
     assert.deepEqual(database, ['/api/plugins/anima-rag/list', '/api/plugins/anima-rag/delete_collection']);
     const dbView = await ui('database');
-    assert.match(dbView.text, /向量接口.*HTTP 404.*检查接口地址/);
-    assert.match(dbView.text, /向量删除.*HTTP 524.*核对记录/);
+    assert.match(dbView.text, /向量接口.*HTTP 404.*接口不存在/);
+    assert.match(dbView.history[1].detail, /向量接口.*HTTP 404.*检查接口地址/);
+    assert.match(dbView.text, /向量删除.*HTTP 524.*勿重复提交/);
+    assert.match(dbView.history[0].detail, /向量删除.*HTTP 524.*核对记录/);
     assert.deepEqual(dbView.history.slice(0, 2).map(x => [x.stage, x.component]), [['deletion', 'plugin'], ['database', 'plugin']]);
     assert.equal(requests.length, 5);
     assert.equal(modelDispatches, 1);

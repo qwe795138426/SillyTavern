@@ -1,6 +1,6 @@
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { recentRuntimeErrors, reportRuntimeError } from '../../public/scripts/runtime-errors.js';
+import { captureRuntimeScope, recentRuntimeErrors, reportRuntimeError } from '../../public/scripts/runtime-errors.js';
 import assert from 'node:assert/strict';
 import { setImmediate as tick } from 'node:timers/promises';
 import { EventEmitter } from '../../public/lib/eventemitter.js';
@@ -270,7 +270,7 @@ test('hosted bootstrap keeps inactive and pending silent; failures release sched
             },
         };
         const env = {
-            serviceHost, reportRuntimeError, activeExtensions: new Set([owner]), extension_settings: { disabledExtensions: [] },
+            serviceHost, captureRuntimeScope, reportRuntimeError, activeExtensions: new Set([owner]), extension_settings: { disabledExtensions: [] },
             getContext: () => ({}), setExtensionServicesEnabled: async () => {}, toastr: { warning: text => warnings.push(text) },
             fetch: async () => mode === 'http' ? new Response('private', { status: 403 }) : Response.json({ active: mode !== 'legacy' }),
             load: async path => path.endsWith('index.js') ? (mode === 'version' ? {} : plugin) : {

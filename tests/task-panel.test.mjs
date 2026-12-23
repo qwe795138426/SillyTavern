@@ -85,17 +85,24 @@ async function browser(initTaskPanel, token) {
         const dialog = document.querySelector('#runtime_services');
         await dialog.querySelector('[data-action="start"]').onclick();
         const notice = dialog.querySelector('[role="status"]').textContent;
-        if (!notice.includes('缺少依赖') || !notice.includes('任务管理 #E') || /private-|secret/.test(dialog.outerHTML)) throw Error('Unsafe service notice');
+        if (!notice.includes('缺少依赖') || !/#E\d+$/.test(notice) || /private-|secret/.test(dialog.outerHTML)) throw Error('Unsafe service notice');
         dispose();
         await step('start');
         open();
         await waitFor('已接收');
         panel().querySelector('details').open = true;
         await waitFor(notice);
-        const { runtimeErrors } = await import('/runtime-errors.js');
+        const { runtimeErrors, recentRuntimeErrors } = await import('/runtime-errors.js');
+        const details = async (text, evidence) => {
+            const item = recentRuntimeErrors().find(item => item.text === text);
+            if (!item?.detail.includes(evidence) || !item.detail.includes(`任务管理 #${item.id}`)) throw Error('Missing detail: ' + evidence);
+            await waitFor(item.detail);
+        };
+        await details(notice, '缺少依赖');
         const warning = runtimeErrors.report({ stage: 'status', reason: 'http', outcome: 'unknown', response: await fetch('/synthetic') });
-        if (!warning.includes('HTTP 429') || !warning.includes('#1234abcd-123')) throw Error('Missing server correlation');
+        if (!warning.includes('HTTP 429') || !/#E\d+$/.test(warning)) throw Error('Missing server correlation');
         await waitFor(warning);
+        await details(warning, 'HTTP 429 · #1234abcd-123');
         // Real Anima proxy adapter, same-origin native XHR and task records. No extension discovery.
         const { generateText, reportAnimaFailure } = await import('/anima-api.js');
         window.SillyTavern = { getContext: () => ({ runtimeErrors }) };
@@ -108,8 +115,9 @@ async function browser(initTaskPanel, token) {
             } catch (error) {
                 reportAnimaFailure(stage, { error, response: trace.response, notify: text => { notice = text; } });
             }
-            if (!notice?.includes(`HTTP ${status}`) || !notice.includes(`#${id}`) || !notice.includes('可能已计费')) throw Error('Missing XHR evidence');
+            if (!notice?.includes(`HTTP ${status}`) || !/#E\d+$/.test(notice) || !notice.includes('可能已计费')) throw Error('Missing XHR evidence');
             await waitFor(notice);
+            await details(notice, `HTTP ${status} · #${id}`);
         }
         const llm = { source: 'openai', url: 'https://private.invalid', key: 'private-secret' };
         const extensionSettings = { anima_memory_system: { api: { llm } } };
@@ -121,9 +129,10 @@ async function browser(initTaskPanel, token) {
         for (const status of [429, 404, 524]) {
             await execute.triggerHandler('click');
             const text = errors.shift();
-            if (errors.length || !text?.includes(`状态校准 · HTTP ${status} · #abcd1234-${status}`)
+            if (errors.length || !text?.includes(`状态校准 HTTP ${status}`) || !/#E\d+$/.test(text)
                 || !text.includes('可能已计费') || !text.includes('勿重复提交') || /重试|尚未派发|private|<img/.test(text)) throw Error('Unsafe calibration diagnostic');
             await waitFor(text);
+            await details(text, `状态校准 · HTTP ${status} · #abcd1234-${status}`);
         }
         execute.remove();
         delete window.toastr;
@@ -289,7 +298,7 @@ test('task dialog tracks disconnected jobs, isolated restart, cancellation and p
     await boot();
     const read = file => fs.readFileSync(new URL('../public/' + file, import.meta.url), 'utf8');
     const entry = read('index.html').match(/<a id="option_tasks"[^>]*>[\s\S]*?<\/a>/)[0];
-    assert.match(read('script.js'), /initTaskPanel\(getRequestHeaders, pageBus\.api\)/);
+    assert.match(read('script.js'), /initTaskPanel\(getRequestHeaders, pageBus\.api, \{\s*scope: .*currentUser.*chatLoadGeneration/);
     app.get('/', (req, res) => res.send(`<!doctype html><meta charset="utf-8"><style>${read('css/popup.css').replace(/^@import.*$/gm, '')}</style>${entry}<script src="/jquery.js"></script><script type="module">import { initTaskPanel } from '/panel.js'; (${browser})(initTaskPanel,'${token}');</script>`));
     app.get('/util/background-polling.js', (req, res) => res.type('js').send(read('scripts/util/background-polling.js')));
     app.get('/jquery.js', (req, res) => res.type('js').send(read('lib/jquery-3.5.1.min.js')));

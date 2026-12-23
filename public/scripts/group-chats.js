@@ -97,7 +97,7 @@ import { POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { compressRequest } from './request-compression.js';
-import { reportRuntimeError } from './runtime-errors.js';
+import { captureRuntimeScope } from './runtime-errors.js';
 
 export {
     selected_group,
@@ -722,8 +722,13 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = u
         signal = undefined;
     }
     const session = getGroupSaveSession();
-    if (session.loading || session.saveUnknown || session.pending || (deadline && deadline.session !== session)) return false;
+    if (session.loading || (deadline && deadline.session !== session)) return false;
     const owner = deadline ?? new ChatSaveDeadline(session);
+    if (session.saveUnknown) {
+        owner.report({ component: 'save', stage: 'check', reason: 'save_unknown', outcome: 'not_sent' });
+        return false;
+    }
+    if (session.pending) return false;
     const write = async () => {
         let release;
         session.pending = new Promise(resolve => { release = resolve; });
@@ -732,7 +737,7 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = u
         } catch (error) {
             if (owner.failure && error === owner.failure) return false;
             if (!owner.started) throw error;
-            return owner.fail('save_result_unknown');
+            return owner.unconfirmedGroupSave('network');
         } finally {
             session.pending = undefined;
             release();
@@ -773,19 +778,24 @@ async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline,
         return false;
     }
     if (!response.ok) {
-        if (!deadline.rejected(response.status)) return false;
+        if (!deadline.rejected(response.status)) return deadline.unconfirmedGroupSave('http', response);
         if (response.status === 409) {
-            const item = reportRuntimeError({ component: 'save', stage: 'save', reason: 'conflict', outcome: 'rejected', response });
+            const item = deadline.report({ component: 'save', stage: 'save', reason: 'conflict', outcome: 'rejected', response });
             deadline.notify('error', item?.text ?? t`Group Chat could not be saved`);
             return false;
         }
-        if (!manual || deadline.failure) return false;
-        const errorData = await response.json();
-        const isIntegrityError = response.status === 400 && errorData?.error === 'integrity' && !force;
-        if (!isIntegrityError) {
-            deadline.notify('error', t`Check the server connection and reload the page to prevent data loss.`, t`Group Chat could not be saved`);
+        const rejected = () => {
+            const item = deadline.report({ component: 'save', stage: 'save', reason: 'http', outcome: 'rejected', response });
+            deadline.notify('error', item?.text ?? t`Check the server connection and reload the page to prevent data loss.`, t`Group Chat could not be saved`);
             return false;
-        }
+        };
+        if (!manual || deadline.failure) return rejected();
+        const errorData = await response.json().catch(error => {
+            rejected();
+            throw error;
+        });
+        const isIntegrityError = response.status === 400 && errorData?.error === 'integrity' && !force;
+        if (!isIntegrityError) return rejected();
 
         if (!stillCurrent() || deadline.failure) return false;
         // A new chat is refused when the chat file has messages that were not loaded.
@@ -813,8 +823,8 @@ async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline,
         return writeGroupChat(groupId, shouldSaveGroup, true, signal, deadline, manual);
     }
 
-    const data = await response.json();
-    if (data?.ok !== true || data.error) return deadline.fail('save_result_unknown');
+    const data = await response.json().catch(() => null);
+    if (data?.ok !== true || data.error) return deadline.unconfirmedGroupSave('format', response);
     if (!stillCurrent()) return false;
     deadline.started = false;
     deadline.session.saveUnknown = false;
@@ -1120,6 +1130,7 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
 
     // Auto mode and extensions can call this entry without Generate's ping.
     const targetGroup = selected_group;
+    const ownsScope = captureRuntimeScope();
     const userInput = byAutoMode ? '' : params.groupInput ?? String($('#send_textarea').val());
     const ownsGroup = captureGroupSession();
     if (!await pingServer(true) || !ownsGroup() || is_group_generating) return;
@@ -1248,9 +1259,11 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
         // batch while auto mode is armed. Never advance on a rejected member.
         const stopped = params.signal?.aborted;
         stopAutoModeGeneration();
+        if (!ownsScope()) throw error;
         try {
             if (!error?.saveNotified && error?.name === 'UserMessageSaveError') {
-                toastr.warning('群聊消息保存未确认，已停止队列和自动模式。请重新打开聊天核对。', undefined, { preventDuplicates: true });
+                const detail = ChatSaveDeadline.groupFailure(error.cause);
+                toastr.warning(detail ? `${detail} 已停止群聊队列和自动模式。` : '群聊消息保存未确认，已停止队列和自动模式。请重新打开聊天核对。', undefined, { preventDuplicates: true });
             } else if (!error?.saveNotified && !stopped) {
                 toastr.warning('群聊队列和自动模式已停止。生成结果未知时，请核对聊天和费用，勿重复发送。', undefined, { timeOut: 0, closeButton: true, preventDuplicates: true });
             }

@@ -141,7 +141,10 @@ export function createRuntimeBus() {
         const work = Promise.resolve().then(async () => {
             controller.signal.throwIfAborted();
             if (names.get(name) !== owner) throw failure('REVOKED', id);
-            const result = await handler(body, { id, signal: controller.signal });
+            // Only the built-in task reader needs the panel's request identity, never the copied payload.
+            const context = { id, signal: controller.signal };
+            if (name === 'st.server' && member === 'tasks') context.callerSignal = signal;
+            const result = await handler(body, context);
             controller.signal.throwIfAborted();
             return copy(result);
         }).catch(() => { throw failure('HANDLER_FAILED', id); }).finally(() => {

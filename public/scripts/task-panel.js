@@ -1,4 +1,4 @@
-import { reportTaskFailure, reportRuntimeError, recentRuntimeErrors, subscribeRuntimeErrors } from './runtime-errors.js';
+import { invalidateRuntimeScope, subscribeRuntimeScope, requestTaskList, reportTaskFailure, reportRuntimeError, recentRuntimeErrors, subscribeRuntimeErrors } from './runtime-errors.js';
 import { subscribeBackgroundPolling } from './util/background-polling.js';
 
 const operations = {
@@ -87,7 +87,25 @@ function taskRow(task, cancel, review, recover) {
 
 let taskMenu;
 
-export function initTaskPanel(getRequestHeaders, bus) {
+/**
+ * @param {Function} getRequestHeaders Header factory for this session
+ * @param {object} [bus] Built-in page bus
+ * @param {{scope?: () => string|undefined}} [options] Account and chat ownership key
+ */
+export function initTaskPanel(getRequestHeaders, bus, { scope } = {}) {
+    function ownership() {
+        try {
+            if (scope) {
+                const key = scope();
+                return typeof key === 'string' && key ? key : undefined;
+            }
+            const headers = new Headers(getRequestHeaders());
+            headers.delete('X-ST-Generation'); // Per-request nonce, not a session identifier.
+            return JSON.stringify([...headers]);
+        } catch {
+            return undefined; // Fail closed if the owner cannot be checked.
+        }
+    }
     const entry = document.getElementById('option_tasks');
     if (entry && taskMenu?.entry === entry && taskMenu.bus === bus) return taskMenu.dispose;
     taskMenu?.dispose();
@@ -102,21 +120,59 @@ export function initTaskPanel(getRequestHeaders, bus) {
     };
     const history = [];
     const listeners = new Set();
-    try {
+    const polling = { stopped: false, owner: ownership(), denied: false };
+    function checkOwner() {
+        const current = ownership();
+        if (current !== polling.owner || current === undefined) {
+            invalidateRuntimeScope();
+            return false;
+        }
+        return true;
+    }
+    // Replacing subscriptions also drops notifications queued before the switch.
+    let subscriptions;
+    function subscribe() {
+        subscriptions?.abort();
+        subscriptions = new AbortController();
+        if (polling.denied || polling.owner === undefined) return;
         for (const member of ['save', 'effect', 'provider']) {
             bus?.subscribe('st.generation', member, ({ id, body }) => {
+                if (!checkOwner()) return;
                 const label = { save: '保存', effect: '插件', provider: '模型接口' }[member];
                 const detail = [body.op, body.action, body.state, body.code, body.status].filter(Boolean).join(' ');
                 history.unshift('#' + id + ' ' + label + ' ' + detail);
                 if (history.length > 32) history.pop();
                 for (const update of listeners) update();
-            }, { signal });
+            }, { signal: subscriptions.signal });
         }
+    }
+    signal.addEventListener('abort', () => subscriptions?.abort(), { once: true });
+    try {
+        subscribe();
     } catch (error) {
         controller.abort();
         throw error;
     }
-    entry.addEventListener('click', () => showTasks(getRequestHeaders, bus, history, listeners), { signal });
+    const reset = (denied, refusal) => {
+        polling.owner = ownership();
+        polling.denied ||= denied;
+        polling.refusal = refusal?.id;
+        if (denied) polling.stopped = true;
+        history.length = 0;
+        polling.invalidate?.(refusal);
+        subscribe();
+    };
+    signal.addEventListener('abort', subscribeRuntimeScope(reset), { once: true });
+    polling.authorized = () => {
+        if (!polling.denied) return;
+        polling.denied = false;
+        polling.refusal = undefined;
+        subscribe();
+    };
+    entry.addEventListener('click', () => {
+        checkOwner();
+        if (polling.owner !== undefined) showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polling);
+    }, { signal });
     entry.addEventListener('keydown', event => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
         event.preventDefault();
@@ -126,7 +182,7 @@ export function initTaskPanel(getRequestHeaders, bus) {
     return dispose;
 }
 
-function showTasks(getRequestHeaders, bus, history, listeners) {
+function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polling) {
     if (document.getElementById('task_panel')) return;
     const dialog = element('dialog', '', 'popup vertical_scrolling_dialogue_popup left_aligned_dialogue_popup');
     dialog.id = 'task_panel';
@@ -134,22 +190,27 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     dialog.addEventListener('keydown', event => event.stopPropagation());
     const body = element('div', '', 'popup-body');
     const controls = element('div', '', 'flex-container alignItemsCenter');
-    const previous = button('上一页', () => refresh(page - 1));
-    const next = button('下一页', () => refresh(page + 1));
+    const previous = button('上一页', () => manual(page - 1));
+    const next = button('下一页', () => manual(page + 1));
     const index = element('span');
     const notice = element('div', '正在查询…');
     notice.setAttribute('role', 'status');
     const list = element('div', '', 'popup-content');
     list.style.overflowWrap = 'anywhere';
-    const reload = button('刷新', () => refresh());
+    const reload = button('刷新', () => manual(page));
+    const stale = element('strong', '列表已过期，请勿按旧状态操作。');
+    stale.setAttribute('data-i18n', stale.textContent);
+    stale.hidden = true;
     controls.append(element('h3', '任务管理'), reload, previous, index, next, button('关闭', () => dialog.close()));
-    body.append(controls, element('small', '每个聊天仅显示最近的生成与插件记录。取消无法保证停止供应商计费。试点计时含排队，次数按开始回执统计。同进程 CPU 和内存无法精确分摊。'), notice, list);
+    body.append(controls, element('small', '每个聊天仅显示最近的生成与插件记录。取消无法保证停止供应商计费。试点计时含排队，次数按开始回执统计。同进程 CPU 和内存无法精确分摊。'), notice, stale, list);
     const errors = element('details');
     const summary = element('summary', '本页错误（最近 32 条）');
     summary.setAttribute('data-i18n', summary.textContent);
     const records = element('div');
     const showErrors = () => {
-        records.replaceChildren(...recentRuntimeErrors().map(item => element('p', `${new Date(item.time).toLocaleTimeString()} · ${item.text} ×${item.count}`)));
+        if (!dialog.open || !checkOwner()) return;
+        const visible = recentRuntimeErrors().filter(item => !polling.denied || item.id === polling.refusal);
+        records.replaceChildren(...visible.map(item => element('p', `${new Date(item.time).toLocaleTimeString()} · ${item.text} ×${item.count} · ${item.detail}`)));
     };
     errors.append(summary, records);
     errors.addEventListener('toggle', showErrors);
@@ -160,11 +221,13 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     log.style.whiteSpace = 'pre-wrap';
     requests.append(element('summary', '服务器请求诊断（最近 30 分钟，最多 32 条）'), log);
     body.append(requests);
+    let info;
     if (bus) {
         const details = element('details');
-        const info = element('pre');
+        info = element('pre');
         info.style.whiteSpace = 'pre-wrap';
         const update = () => {
+            if (!dialog.open || !checkOwner() || polling.denied) return;
             const stats = bus.diagnostics();
             info.textContent = ['总线调用中 ' + stats.active + '，丢弃通知 ' + stats.dropped + '，订阅异常 ' + stats.faults, ...history].join('\n');
         };
@@ -178,89 +241,161 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     document.body.append(dialog);
     dialog.showModal();
 
-    let controller, page = 0, more = false;
+    let controller, plan, rows, page = 0, more = false, message = '';
+    function clearView() {
+        rows = undefined;
+        stale.hidden = true;
+        list.replaceChildren();
+        log.textContent = index.textContent = '';
+        more = false;
+    }
+    function current() {
+        return dialog.open && clock.active && checkOwner();
+    }
+    polling.invalidate = refusal => {
+        clearView();
+        records.replaceChildren();
+        if (info) info.textContent = '';
+        message = '';
+        display();
+        if (!refusal) {
+            stop();
+            dialog.close();
+        }
+    };
+    function controlsBusy(busy) {
+        reload.disabled = busy;
+        previous.disabled = busy || page === 0;
+        next.disabled = busy || !more;
+    }
+    function stop() {
+        clock.cancel();
+        plan?.stop();
+        plan = undefined;
+        controller?.abort();
+        controller = undefined;
+    }
+    function display(text = undefined) {
+        notice.removeAttribute('data-i18n');
+        notice.textContent = [message, text].filter(Boolean).join(' · ');
+    }
+    function manualOnly() {
+        const prompt = '自动查询已停止，请手动刷新。';
+        display(prompt);
+        notice.setAttribute('data-i18n', prompt);
+    }
+    function schedule() {
+        const pending = plan;
+        const scheduled = pending.schedule(clock, () => {
+            if (pending === plan && current()) void refresh(pending);
+        });
+        if (!scheduled) {
+            pending.stop();
+            plan = undefined;
+        }
+        display((scheduled ?? pending.item).text);
+    }
     const clock = subscribeBackgroundPolling({
-        resume: refresh,
+        resume() {
+            if (!current()) return;
+            if (plan) schedule();
+            else if (!polling.stopped) void refresh();
+            else manualOnly();
+        },
         pause() {
-            controller?.abort();
-            controller = undefined;
+            if (controller) stop();
+            else plan?.pause();
+            clearView();
+            controlsBusy(false);
         },
     });
-    async function request(data, signal) {
-        let response;
-        try {
-            response = await fetch('/api/background-generation/tasks', {
-                method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(data), cache: 'no-store',
-                signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-            });
-            if (!response.ok) throw new Error('Task request failed');
-            const result = await response.json();
-            if (data.action === 'list' && !Array.isArray(result?.tasks)) throw Error('Invalid task list');
-            if ((data.action === 'cancel' && result?.state !== 'cancelled') || (data.action === 'review' && result?.state !== 'reviewed')) throw Error('Invalid task acknowledgement');
-            return result;
-        } catch (error) {
-            if (!signal.aborted) reportTaskFailure({ stage: data.action, response, error });
-            throw error;
+    function manual(target) {
+        if (!current() || controller || target < 0 || target > page && !more) return;
+        stop();
+        if (target !== page) {
+            clearView();
+            list.scrollTop = 0;
         }
+        page = target;
+        message = '';
+        void refresh();
     }
-    function cancel(task) {
-        if (controller || !clock.active || !window.confirm(`取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`)) return;
-        void refresh(page, task.generation.cancelKey);
-    }
-    function review({ avatar, file, generation }) {
-        if (controller || !clock.active || !window.confirm(`确认已核对 ${avatar} / ${file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`)) return;
-        void refresh(page, undefined, { action: 'review', avatar, file, reviewKey: generation.reviewKey });
-    }
-    let restoring = false;
-    async function recover(task) {
-        if (restoring || controller || !clock.active || !window.confirm('确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。')) return;
-        restoring = true;
-        let failure;
-        const warn = error => {
-            const item = failure ?? reportRuntimeError({ component: 'tasks', stage: 'recover', reason: error ? 'failed' : 'conflict', outcome: 'unconfirmed', error });
-            try { toastr.warning(item?.text ?? '未确认恢复。请检查原聊天、保存版本和有效期。'); } catch { /* The panel may already be detached. */ }
-        };
-        try {
-            const { recoverAnimaStatus } = await import('./background-generation.js');
-            if (!dialog.open) return;
-            if (await recoverAnimaStatus(task, { onFailure: item => { failure = item; } })) toastr.success('Anima 状态已恢复，未重发模型请求。');
-            else warn();
-        } catch (error) {
-            warn(error);
-        } finally {
-            restoring = false;
-            void refresh();
-        }
-    }
-    async function refresh(target = page, cancelKey = undefined, reviewRequest = undefined) {
-        if (controller || !dialog.open || !clock.active) return;
+
+    // A row is valid for exactly one successful render. Detached handlers and
+    // even a confirmation that outlives its view cannot submit a command.
+    async function act(view, task, action, prompt) {
+        const allowed = () => current() && !controller && rows === view && !view.stale;
+        if (!allowed() || !window.confirm(prompt) || !allowed()) return;
         clock.cancel();
         controller = new AbortController();
         const { signal } = controller;
-        const current = () => dialog.open && clock.active && !signal.aborted;
-        reload.disabled = previous.disabled = next.disabled = true;
-        let message = '';
+        const active = () => !signal.aborted && current();
+        clearView();
+        controlsBusy(true);
+        let response, failure;
         try {
-            if (cancelKey) {
-                try {
-                    await request({ action: 'cancel', cancelKey }, signal);
-                    message = '已取消生成。';
-                } catch (error) {
-                    if (current()) message = reportTaskFailure({ stage: 'cancel', error })?.text ?? '任务已变化或取消结果无法确认，请核对最新状态。';
+            if (action === 'recover') {
+                const { recoverAnimaStatus } = await import('./background-generation.js');
+                if (!active()) return;
+                const ok = await recoverAnimaStatus(task, { onFailure: item => { failure = item; } });
+                if (!active()) return;
+                if (!ok) {
+                    failure ??= reportRuntimeError({ component: 'tasks', stage: action, reason: 'conflict', outcome: 'unconfirmed' });
+                    throw Error('Recovery unavailable');
                 }
+                message = 'Anima 状态已恢复，未重发模型请求。';
+                try { toastr.success(message); } catch { /* Keep the confirmed result. */ }
+            } else {
+                const data = action === 'cancel' ? { action, cancelKey: task.generation.cancelKey }
+                    : { action, avatar: task.avatar, file: task.file, reviewKey: task.generation.reviewKey };
+                response = await fetch('/api/background-generation/tasks', {
+                    method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(data), cache: 'no-store',
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+                });
+                if (!response.ok) throw Error('Task request failed');
+                const result = await response.json();
+                if (!active()) return;
+                if (result?.state !== (action === 'cancel' ? 'cancelled' : 'reviewed')) throw Error('Invalid task acknowledgement');
+                message = action === 'cancel' ? '已取消生成。' : '已记录人工核对。';
             }
-            if (reviewRequest) {
-                try {
-                    await request(reviewRequest, signal);
-                    message = '已记录人工核对。';
-                } catch (error) {
-                    if (current()) message = reportTaskFailure({ stage: 'review', error })?.text ?? '核对未确认，请检查最新状态。';
-                }
+        } catch (error) {
+            if (!active()) return;
+            failure ??= action === 'recover' ? reportRuntimeError({ component: 'tasks', stage: action, reason: 'failed', outcome: 'unconfirmed', error })
+                : reportTaskFailure({ stage: action, response, error });
+            message = failure?.text ?? '结果未确认，请核对最新状态。';
+            if (action === 'recover') {
+                try { toastr.warning(message); } catch { /* The panel also displays this notice. */ }
             }
-            if (!current()) return;
-            const result = bus ? await bus.call('st.server', 'tasks', { page: target }, { signal })
-                : await request({ action: 'list', page: target }, signal);
-            if (!current()) return;
+            if ([401, 403].includes(failure?.status)) {
+                invalidateRuntimeScope({ denied: true, keep: failure });
+                message = failure.text;
+            }
+        } finally {
+            if (active()) {
+                controller = undefined;
+                controlsBusy(false);
+                display();
+                if (!polling.stopped) void refresh();
+            }
+        }
+    }
+    async function refresh(prior = undefined) {
+        if (controller || !current()) return;
+        if (prior || polling.stopped) display('正在查询…');
+        clock.cancel();
+        controller = new AbortController();
+        const { signal } = controller;
+        const active = () => !signal.aborted && current();
+        controlsBusy(true);
+        let response;
+        try {
+            response = await requestTaskList(page, getRequestHeaders, signal, bus, prior);
+            if (!active()) {
+                response.plan?.stop();
+                return;
+            }
+            const { result } = response;
+            if (!result) throw response.error ?? Error('Task read unavailable');
             const labels = { status: 'Anima 状态', summary: 'Anima 总结', aux: '辅助接口', retrieval: 'Anima 检索', generation: '酒馆生成', embedding: '向量', rerank: '重排', upstream: '上游' };
             log.textContent = (result.requests ?? []).map(item => {
                 const status = item.closed ? '连接已断开' : item.code ? 'HTTP ' + item.code : '等待响应';
@@ -268,31 +403,60 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
                 return [new Date(item.start).toLocaleTimeString(), '#' + item.id, labels[item.kind], status, (item.elapsed ?? Date.now() - item.start) + 'ms', ...steps].join(' · ');
             }).join('\n') || '暂无记录';
             const focusedKey = list.contains(document.activeElement) && document.activeElement.value;
-            list.replaceChildren(...result.tasks.map(task => taskRow(task, cancel, review, recover)));
-            if (target !== page) list.scrollTop = 0;
+            const view = { stale: false };
+            list.replaceChildren(...result.tasks.map(task => taskRow(task,
+                task => act(view, task, 'cancel', `取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`),
+                task => act(view, task, 'review', `确认已核对 ${task.avatar} / ${task.file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`),
+                task => act(view, task, 'recover', '确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。'))));
             if (focusedKey) [...list.querySelectorAll('button')].find(node => node.value === focusedKey)?.focus({ preventScroll: true });
-            page = target;
+            if (!active()) return;
+            rows = view;
+            stale.hidden = true;
             more = result.more;
             index.textContent = `第 ${page + 1} 页`;
-            notice.textContent = message || (result.tasks.length ? '' : '本页暂无任务');
+            display(result.tasks.length ? '' : '本页暂无任务');
+            message = '';
+            polling.authorized();
+            polling.stopped = false;
+            plan = undefined;
+            response.confirm?.();
+            if (active()) clock.schedule(refresh, 5000);
         } catch (error) {
-            if (!current()) return;
-            const failure = reportTaskFailure({ stage: 'list', error });
-            notice.textContent = [message, failure?.text ?? '状态更新失败，请检查连接后刷新。'].filter(Boolean).join(' · ');
-            list.replaceChildren();
+            if (!active()) return;
+            polling.stopped = true;
+            plan = response?.plan;
+            const failure = plan?.item ?? reportTaskFailure({ stage: 'list', error });
+            if ([401, 403].includes(failure?.status)) {
+                invalidateRuntimeScope({ denied: true, keep: failure });
+            } else if (plan?.retain && rows) {
+                rows.stale = true;
+                stale.hidden = false;
+                for (const node of list.querySelectorAll('button')) node.disabled = true;
+                plan.markStale();
+            } else {
+                clearView();
+                history.length = 0;
+                for (const update of listeners) update();
+            }
+            if (plan) schedule();
+            else {
+                prior?.stop();
+                display(failure?.text ?? '状态更新失败，请检查连接后刷新。');
+            }
         } finally {
-            if (current()) {
+            if (active()) {
                 controller = undefined;
-                reload.disabled = false;
-                previous.disabled = page === 0;
-                next.disabled = !more;
-                clock.schedule(refresh, 5000);
+                controlsBusy(false);
             }
         }
     }
     dialog.addEventListener('close', () => {
+        stop();
+        polling.invalidate = undefined;
         clock.dispose();
         dialog.remove();
     }, { once: true });
-    void refresh();
+    controlsBusy(false);
+    if (polling.stopped) manualOnly();
+    else void refresh();
 }

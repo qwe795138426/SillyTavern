@@ -1,3 +1,4 @@
+import { invalidateRuntimeScope } from './runtime-errors.js';
 import { getRequestHeaders } from '../script.js';
 import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { canViewSecrets } from './secrets.js';
@@ -20,7 +21,9 @@ const SESSION_EXTEND_INTERVAL = 10 * 60 * 1000;
  * @returns {Promise<void>}
  */
 export async function setUserControls(isEnabled) {
+    const changed = accountsEnabled !== isEnabled;
     accountsEnabled = isEnabled;
+    if (changed) invalidateRuntimeScope();
 
     if (!isEnabled) {
         $('#logout_button').hide();
@@ -67,10 +70,13 @@ async function getCurrentUser() {
         });
 
         if (!response.ok) {
+            if ([401, 403].includes(response.status)) invalidateRuntimeScope({ denied: true });
             throw new Error('Failed to get current user');
         }
 
+        const previous = currentUser?.handle;
         currentUser = await response.json();
+        if (previous !== currentUser?.handle) invalidateRuntimeScope();
         $('#admin_button').toggle(accountsEnabled && isAdmin());
     } catch (error) {
         console.error('Error getting current user:', error);
@@ -860,6 +866,7 @@ async function openAdminPanel() {
  * @returns {Promise<void>}
  */
 async function logout() {
+    invalidateRuntimeScope({ denied: true });
     await fetch('/api/users/logout', {
         method: 'POST',
         headers: getRequestHeaders({ omitContentType: true }),
@@ -910,6 +917,7 @@ async function extendUserSession() {
         });
 
         if (!response.ok) {
+            if ([401, 403].includes(response.status)) invalidateRuntimeScope({ denied: true });
             throw new Error('Ping did not succeed', { cause: response.status });
         }
     } catch (error) {

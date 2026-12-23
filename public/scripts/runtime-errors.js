@@ -1,3 +1,5 @@
+import { scheduleBackgroundPoll } from './util/background-polling.js';
+
 // Page-local diagnostics. Never render exception fields, stringify inputs or keep responses.
 const components = { service: '服务', hosting: '自动状态托管', background: '后台任务', tasks: '任务管理', save: '聊天保存', generation: '生成', plugin: '插件报告' };
 const stages = {
@@ -6,6 +8,7 @@ const stages = {
     list: '查询', cancel: '取消', review: '人工核对', status: '状态', calibration: '状态校准', summary: '总结', retrieval: '检索', database: '向量接口', deletion: '向量删除', commit: '提交',
 };
 const reasons = {
+    save_wait: '等待保存超时，请保留草稿并核对聊天', save_unknown: '上次保存结果未知，请重新打开聊天核对',
     protocol: '页面版本不兼容，请保留草稿并刷新', maintenance: '服务器维护中，请等待维护解除', key: '缺少接口密钥，请检查接口设置', key_format: '密钥含非法字符，请检查接口设置', address: '接口地址含非法字符，请检查接口设置',
     worldbook: '状态已保存，世界书同步未确认，请核对世界书', dependency: '缺少校验库，请检查扩展文件', helper: '等待助手超时，请检查依赖扩展', library: '本地库加载失败，请检查扩展文件',
     missing: '缺少依赖，请检查扩展和服务登记', disabled: '服务已停用，请检查启用状态', denied: '授权被拒绝，请检查服务权限',
@@ -15,7 +18,13 @@ const reasons = {
     http: '接口返回错误，请检查请求诊断', format: '响应格式错误，请检查接口配置', empty: '响应为空，请检查接口配置',
     prompt: '提示词为空，请检查校准设置', invalid: '校验失败，请检查输入', storage: '写入未确认，请核对保存状态', unknown: '未收到确认，请检查回执', failed: '操作失败，请检查运行状态',
 };
-const httpHints = new Map([[404, '接口不存在，请检查接口地址'], [429, '请求受限，请核对配额和频率'], [524, '网关等待上游响应超时']]);
+const httpHints = new Map([
+    [401, '身份验证失败，请检查登录或接口凭据'], [403, '访问被拒绝，请检查权限'],
+    [404, '接口不存在，请检查接口地址'], [408, '请求超时，请核对请求状态'],
+    [429, '请求受限，请核对配额和频率'], [500, '服务器内部错误，请检查服务器诊断'],
+    [502, '网关响应异常，请检查上游服务'], [503, '服务暂不可用，请检查服务状态'],
+    [504, '网关超时，请核对请求状态'], [524, '网关等待上游响应超时'],
+]);
 const outcomes = { unconfirmed: '结果未知，请核对记录，勿重复提交', not_sent: '尚未派发', rejected: '已拒绝', unknown: '结果不明，可能已计费，请核对用量，勿重复提交', failed: '失败' };
 const capacity = 32, mergeMs = 5000;
 const history = [];
@@ -24,8 +33,21 @@ const causes = new WeakMap();
 let serial = 0;
 const known = (table, key) => typeof key === 'string' && Object.hasOwn(table, key);
 
+// Never shorten a valid server deadline to fit a browser timer.
+function retrySeconds(header) {
+    if (!header) return;
+    if (/^\d+$/.test(header)) {
+        const seconds = Number(header);
+        return Number.isSafeInteger(seconds) ? seconds || undefined : Infinity;
+    }
+    const date = new Date(header);
+    if (date.toUTCString() !== header) return;
+    const seconds = Math.ceil((date.getTime() - Date.now()) / 1000);
+    return seconds > 0 ? seconds : undefined;
+}
+
 // The bridge accepts a native Fetch or XHR response, not caller-supplied status codes or IDs.
-function metadata(response, plugin, vertex) {
+function metadata(response, plugin, vertex, list = false) {
     if (!response) return {};
     try {
         const xhr = typeof XMLHttpRequest !== 'undefined' && response instanceof XMLHttpRequest;
@@ -38,17 +60,16 @@ function metadata(response, plugin, vertex) {
         const id = xhr ? prototype.getResponseHeader.call(response, 'X-ST-Request-Id') : Headers.prototype.get.call(read('headers'), 'X-ST-Request-Id');
         const requestId = local && /^[a-f0-9]{8}-[a-f0-9]{3}$/.test(id) ? id : undefined;
         const result = { status: status >= 100 && status <= 599 ? status : undefined, requestId };
+        if (list && local && !xhr && status >= 400) {
+            result.wait = retrySeconds(Headers.prototype.get.call(read('headers'), 'Retry-After'));
+        }
         if (vertex && local && !xhr && status >= 400) {
             const header = name => Headers.prototype.get.call(read('headers'), name);
             const upstream = header('X-SillyTavern-Vertex-Status');
             if (/^[45]\d{2}$/.test(upstream)) result.upstreamStatus = Number(upstream);
             if ((result.upstreamStatus ?? status) === 429) {
-                const retry = header('Retry-After');
-                const date = new Date(retry);
-                const delay = /^\d+$/.test(retry) ? Number(retry)
-                    : date.toUTCString() === retry ? Math.ceil((date.getTime() - Date.now()) / 1000) : 0;
-                const hint = Number.isSafeInteger(delay) && delay > 0 ? '建议至少等待 ' + delay + ' 秒。' : '请稍后再试或检查项目配额。';
-                result.rateLimit = 'Vertex AI 限流或配额不足（429）。' + hint + '已停止本次生成，未自动重发。';
+                const delay = retrySeconds(header('Retry-After'));
+                result.rateLimit = Number.isSafeInteger(delay) && delay > 0 ? '建议至少等待 ' + delay + ' 秒' : '请稍后再试或检查项目配额';
             }
         }
         return result;
@@ -57,19 +78,72 @@ function metadata(response, plugin, vertex) {
     }
 }
 
-function record(input, plugin) {
+// These chat routes can fail after replacing the file. Only documented
+// pre-write rejections may release the unknown-save barrier.
+/** @param {number} status HTTP status observed by the save owner */
+export function saveFailureOutcome(status) {
+    return [400, 401, 403, 409, 413].includes(status) ? 'rejected' : 'unconfirmed';
+}
+
+const listReads = new WeakMap();
+const listPlans = new WeakMap();
+const backoff = [10, 20, 40];
+const maxTimerSeconds = Math.floor(0x7fffffff / 1000);
+const transientStatus = new Set([408, 429, 500, 502, 503, 504, 524]);
+const subjects = { status: '状态接口', summary: '总结接口', list: '任务列表', cancel: '取消任务', review: '人工核对', recover: '恢复', start: '开始回执', claim: '认领', commit: '提交' };
+
+function describe({ component, stage, reason, outcome, status, upstreamStatus, id }, rateLimit, read, wait) {
+    const code = upstreamStatus ?? status;
+    const subject = component === 'save' || component === 'generation' ? components[component]
+        : subjects[stage] ?? (component === 'plugin' ? stages[stage] : components[component]);
+    const hint = rateLimit ? `Vertex AI 限流或配额不足（429）。${rateLimit}。已停止本次生成，未自动重发。` : reason === 'http' && httpHints.get(code) || reasons[reason];
+    const cause = rateLimit ? 'Vertex AI 限流或配额不足' : reason === 'worldbook' ? '状态已保存，世界书同步未确认' : hint.split('，')[0];
+    const prefix = [component === 'plugin' && !['status', 'summary'].includes(stage) && components.plugin, subject, code && code >= 400 && `HTTP ${code}`, cause].filter(Boolean).join(' ');
+    let result = component === 'save' && outcome === 'not_sent' ? '本次写入未发送' : outcomes[outcome];
+    let advice = outcome === 'unknown' ? '可能已计费，勿重复提交' : outcome === 'unconfirmed' ? '结果未知，勿重复提交'
+        : outcome === 'failed' ? hint.split('，')[1] : [result, hint.split('，')[1]].filter(Boolean).join('，');
+    if (component === 'save' && reason === 'timeout' && ['not_sent', 'unconfirmed'].includes(outcome)) {
+        if (outcome === 'unconfirmed') result = '已提交聊天保存，' + result;
+        advice = outcome === 'not_sent' ? '本次尚未写入，请保留草稿' : '已提交，结果未知，勿重复提交，请核对聊天';
+    }
+    if (component === 'generation' && outcome === 'not_sent' && ['save_wait', 'save_unknown'].includes(reason)) {
+        advice = '未发送生成请求，请核对聊天，勿重复发送';
+    }
+    if (rateLimit) advice = `${rateLimit}，${advice}`;
+    let delayMs, retain = false;
+    if (read) {
+        retain = reason === 'network' || reason === 'timeout' || (reason === 'http' && transientStatus.has(status));
+        if (retain && read.retries < backoff.length) {
+            const seconds = Math.max(backoff[read.retries], wait ?? 0);
+            if (seconds <= maxTimerSeconds) delayMs = seconds * 1000;
+        }
+        advice = status === 401 || status === 403 ? '请检查登录和权限' : wait ? '请稍后手动刷新' : '请手动刷新';
+    }
+    const text = [prefix, advice].filter(Boolean).join('，') + `。#${id}`;
+    const suggestion = delayMs ? `建议至少等待 ${delayMs / 1000} 秒后重查` : read ? advice : '不自动重发';
+    return { text, hint, result, suggestion, delayMs, retain, prefix };
+}
+
+function notify() {
+    for (const update of listeners) {
+        try { update(); } catch { /* A detached panel must not interrupt the original operation. */ }
+    }
+}
+
+function record(input, plugin, read = undefined) {
     try {
         const component = plugin ? 'plugin' : input.component;
         const { stage } = input;
         let { reason, outcome } = input;
         if (!known(components, component) || !known(stages, stage) || !known(reasons, reason) || !known(outcomes, outcome)) return;
         if (reason === 'restart' && component !== 'service' && component !== 'hosting') return;
+        if (outcome === 'unknown' && (component === 'save' || component === 'tasks' || stage === 'deletion')) outcome = 'unconfirmed';
         const error = !plugin && input.error;
-        const previousId = causes.get(error)?.id;
-        const previous = previousId && history.find(item => item.id === previousId);
+        const previous = !read && runtimeErrorFor(error);
         if (previous) return previous;
+        const chatCompletion = !plugin && component === 'generation' && input.chatCompletion === true;
         const vertex = !plugin && component === 'generation' && input.vertex === true;
-        const { status, requestId, upstreamStatus, rateLimit } = metadata(input.response, plugin, vertex);
+        const { status, requestId, upstreamStatus, rateLimit, wait } = metadata(input.response, plugin, vertex, !!read);
         // The guard recognizes local refusal codes in 409/503 JSON. A forwarded
         // Vertex body with the same fields cannot establish a local refusal.
         if (upstreamStatus && (reason === 'maintenance' || reason === 'protocol')) {
@@ -77,23 +151,23 @@ function record(input, plugin) {
             outcome = 'unknown';
         }
         const time = Date.now();
-        const index = history.findIndex(item => time - item.time < mergeMs && item.component === component && item.stage === stage
+        const index = read ? -1 : history.findIndex(item => !item.action && item.vertex === vertex && time - item.time < mergeMs && item.component === component && item.stage === stage
             && item.reason === reason && item.outcome === outcome && item.status === status && item.upstreamStatus === upstreamStatus && item.requestId === requestId);
         const match = history[index];
         const id = match?.id ?? `E${++serial}`;
-        const result = component === 'save' && outcome === 'not_sent' ? '本次写入未发送' : outcomes[outcome];
-        const text = [components[component], stages[stage], status && `HTTP ${status}`, upstreamStatus && `Vertex AI HTTP ${upstreamStatus}`, requestId && `#${requestId}`,
-            (reason === 'http' && (rateLimit || httpHints.get(upstreamStatus ?? status))) || reasons[reason], result, `任务管理 #${id}`].filter(Boolean).join(' · ');
-        const item = Object.freeze({ id, text, time, count: (match?.count ?? 0) + 1, component, stage, reason, outcome, status, requestId, upstreamStatus });
+        const fields = { id, time, count: (match?.count ?? 0) + 1, component, stage, reason, outcome, status, requestId, upstreamStatus, vertex };
+        const { text, hint, result, suggestion, delayMs, retain, prefix } = describe(fields, rateLimit, read, wait);
+        const detail = [components[component], stages[stage], status && `HTTP ${status}`, upstreamStatus && `Vertex AI HTTP ${upstreamStatus}`, requestId && `#${requestId}`,
+            hint, result, `任务管理 #${id}`, suggestion].filter(Boolean).join(' · ');
+        const item = Object.freeze({ ...fields, text, detail, suggestion, ...(read && { action: 'pending', retries: read.retries, pauses: 0 }) });
+        if (read) Object.assign(read, { item, delayMs, retain, prefix });
         if (match) history.splice(index, 1);
         history.unshift(item);
         if (history.length > capacity) history.pop();
         if (error && typeof error === 'object') {
-            causes.set(error, { id, chatCompletion: component === 'generation' && input.chatCompletion === true });
+            causes.set(error, { id, chatCompletion });
         }
-        for (const update of listeners) {
-            try { update(); } catch { /* A detached panel must not interrupt the original operation. */ }
-        }
+        notify();
         return item;
     } catch {
         // Hostile getters and revoked proxies are not diagnostic evidence.
@@ -107,12 +181,30 @@ export function reportRuntimeError(input) {
 }
 
 /**
+ * Retain exception ownership without putting a late response into another session's history.
+ * @param {unknown} error Chat Completion rejection
+ */
+export function suppressChatCompletionNotice(error) {
+    if (error && typeof error === 'object') causes.set(error, { chatCompletion: true });
+}
+
+/**
  * The adapter or its Generate owner handles this exception even if history has rotated.
  * @param {unknown} error Original rejection
  * @returns {boolean} Whether Chat Completion owns the notice
  */
 export function hasChatCompletionNotice(error) {
     return causes.get(error)?.chatCompletion === true;
+}
+
+/**
+ * Look up a host failure without inspecting the rejection or creating another report.
+ * @param {unknown} error Original exception
+ * @returns {object|undefined} Current diagnostic if still available
+ */
+export function runtimeErrorFor(error) {
+    const id = causes.get(error)?.id;
+    return id && history.find(item => item.id === id);
 }
 
 /** @returns {ReadonlyArray<object>} Newest first. */
@@ -130,24 +222,214 @@ export const runtimeErrors = Object.freeze({ report: input => record(input, true
 
 // The bus deliberately replaces exceptions. Join only this page's task-list calls by bus ID.
 const taskFailures = new Map();
+const scopeListeners = new Set();
+let scopeGeneration = 0;
 
-/** @param {{stage:string, error:unknown, response?:Response, callId?:number}} evidence Task request evidence */
-export function reportTaskFailure({ stage, error, response, callId }) {
+/** @returns {() => boolean} Whether a pending operation still owns this page’s diagnostics. */
+export function captureRuntimeScope() {
+    const generation = scopeGeneration;
+    return () => generation === scopeGeneration;
+}
+
+/** @param {Function} reset Invalidate open and closed task views on a host session change. */
+export function subscribeRuntimeScope(reset) {
+    scopeListeners.add(reset);
+    return () => scopeListeners.delete(reset);
+}
+
+/** @param {{denied?:boolean, keep?:object}} [options] Only the current refusal belongs to the new boundary. */
+export function invalidateRuntimeScope({ denied = false, keep } = {}) {
+    const refusal = denied && keep && history.includes(keep) ? keep : undefined;
+    scopeGeneration++;
+    history.length = 0;
+    taskFailures.clear();
+    if (refusal) history.push(refusal);
+    for (const reset of scopeListeners) {
+        try { reset(denied, refusal); } catch { /* A detached view must not block a chat load. */ }
+    }
+    notify();
+}
+
+const actions = { scheduled: '已安排重查', executed: '已发起重查', paused: '重查已暂停', stopped: '重查已停止', recovered: '任务列表已更新' };
+
+const listPath = '/api/background-generation/tasks';
+
+// Only the list transport can bind evidence to a read. Neither reports nor bus
+// payloads receive the private signal created by the request owner.
+/**
+ * @param {number} page Task page
+ * @param {HeadersInit} headers Host request headers
+ * @param {{signal:AbortSignal, id?:number, callerSignal?:AbortSignal}} context Bus or direct request
+ * @returns {Promise<object>} Validated task list
+ */
+export async function fetchTaskList(page, headers, { signal, id, callerSignal }) {
+    if (!Number.isSafeInteger(page) || page < 0) throw new Error('Invalid page');
+    const ownsScope = captureRuntimeScope();
+    const read = listReads.get(callerSignal);
+    const options = { method: 'POST', headers: new Headers(headers), signal, cache: 'no-store', body: JSON.stringify({ action: 'list', page }) };
+    let response;
+    function failure(error, reason) {
+        if (!ownsScope()) return;
+        const owner = !response || localListResponse(response) ? read : undefined;
+        const item = record({ component: 'tasks', stage: 'list', reason, outcome: 'failed', response, error }, false, owner);
+        if (item && Number.isSafeInteger(id)) {
+            taskFailures.set(id, item.id);
+            if (taskFailures.size > capacity) taskFailures.delete(taskFailures.keys().next().value);
+        }
+    }
+    function timeout() {
+        if (!callerSignal?.aborted && (id ? signal.reason?.code === 'TIMEOUT' : signal.reason?.name === 'TimeoutError')) failure(signal.reason, 'timeout');
+    }
+    signal.throwIfAborted();
+    signal.addEventListener('abort', timeout, { once: true });
     try {
-        if (stage === 'list' && !callId && error?.code === 'HANDLER_FAILED') {
+        if (read?.previous && !read.previous.ready(page, read.getRequestHeaders, read.bus)) throw Error('Inactive task read');
+        const pending = fetch(listPath, options);
+        read?.previous?.execute();
+        response = await pending;
+        if (!response.ok) throw new Error('Task list unavailable');
+        const result = await response.json();
+        if (!Array.isArray(result?.tasks)) throw Error('Invalid task list');
+        if (read && !localListResponse(response)) throw Error('Unexpected task list origin');
+        if (read) read.valid = true;
+        return result;
+    } catch (error) {
+        if (!signal.aborted) {
+            const { status } = metadata(response, false, false);
+            const reason = response ? status < 400 ? 'format' : status === 409 ? 'conflict' : 'http' : error instanceof TypeError ? 'network' : 'failed';
+            failure(error, reason);
+        }
+        throw error;
+    } finally {
+        signal.removeEventListener('abort', timeout);
+    }
+}
+
+function localListResponse(response) {
+    try {
+        const url = Object.getOwnPropertyDescriptor(Response.prototype, 'url').get.call(response);
+        return url === new URL(listPath, globalThis.location.origin).href;
+    } catch { return false; }
+}
+
+/**
+ * One actual list request. A retry is another read of this same page, never
+ * a callback supplied by a diagnostic reporter or a replay of panel controls.
+ * @param {number} page Task page
+ * @param {Function} getRequestHeaders Host headers
+ * @param {AbortSignal} signal Owner cancellation
+ * @param {object} [bus] Built-in page bus
+ * @param {object} [plan] Prior scheduled read in this view
+ * @returns {Promise<object>} {result, confirm?}, {error, plan?} or {} if cancelled
+ */
+export async function requestTaskList(page, getRequestHeaders, signal, bus, plan) {
+    const previous = listPlans.get(plan);
+    if (plan && !previous?.ready(page, getRequestHeaders, bus)) return {};
+    const callerSignal = AbortSignal.any(previous ? [signal, previous.signal] : [signal]);
+    if (callerSignal.aborted) return {};
+    if (previous) {
+        listPlans.delete(plan);
+        callerSignal.addEventListener('abort', plan.stop, { once: true });
+    }
+    const read = { page, getRequestHeaders, bus, signal: callerSignal, previous, retries: previous?.retries ?? 0 };
+    listReads.set(callerSignal, read);
+    try {
+        let result;
+        if (bus) {
+            const { pageBus } = await import('./util/runtime-bus.js');
+            if (bus !== pageBus.api) throw Error('Invalid task bus');
+            result = await bus.call('st.server', 'tasks', { page }, { signal: callerSignal });
+        } else {
+            const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(15000)]);
+            result = await fetchTaskList(page, getRequestHeaders(), { signal, callerSignal });
+        }
+        if (callerSignal.aborted) return {};
+        if (!read.valid) throw Error('Unverified task list');
+        const confirm = previous ? () => !callerSignal.aborted && previous.confirm() : undefined;
+        return { result, confirm };
+    } catch (error) {
+        if (callerSignal.aborted) return {};
+        if (!read.item) return { error };
+        return { error, plan: listPlan(read) };
+    } finally {
+        listReads.delete(callerSignal);
+    }
+}
+
+function listPlan({ item, delayMs, retain, prefix, signal, page, getRequestHeaders, bus }) {
+    const lifetime = new AbortController();
+    let current = item, deadline, clock, due = false, stale = false;
+    function update(state, wait) {
+        if (['recovered', 'stopped'].includes(current.action)) return;
+        const retries = current.retries + Number(state === 'executed');
+        const pauses = current.pauses + Number(state === 'paused');
+        const label = state === 'scheduled' ? `${Math.ceil(wait / 1000)} 秒后重查` : actions[state];
+        const text = state === 'stopped' ? item.text : `${prefix}，${label}。#${item.id}`;
+        const detail = `${item.detail} · 实际：${stale ? '已标旧并禁用操作，' : ''}${actions[state]}（已重查 ${retries} 次，暂停 ${pauses} 次）`;
+        const index = history.indexOf(current);
+        current = Object.freeze({ ...item, action: state, retries, pauses, stale, text, detail });
+        if (index >= 0) {
+            history[index] = current;
+            notify();
+        }
+        return current;
+    }
+    function stop() {
+        if (current.action === 'scheduled') clock.cancel();
+        const stopped = update('stopped');
+        if (stopped) lifetime.abort();
+        return stopped;
+    }
+    signal.addEventListener('abort', stop, { once: true });
+    const plan = Object.freeze({
+        item, delayMs, retain, stop,
+        markStale() {
+            if (retain && current.action === 'pending') stale = true;
+        },
+        pause() {
+            if (current.action !== 'scheduled') return;
+            clock.cancel();
+            due = false;
+            return update('paused');
+        },
+        schedule(timer, refresh) {
+            if (!delayMs || !['pending', 'paused'].includes(current.action) || typeof refresh !== 'function' || signal.aborted) return;
+            const now = performance.now();
+            const wait = deadline === undefined ? delayMs : Math.max(0, deadline - now);
+            if (!scheduleBackgroundPoll(timer, () => {
+                due = true;
+                refresh();
+            }, wait)) return;
+            clock = timer;
+            deadline ??= now + delayMs;
+            return update('scheduled', wait);
+        },
+    });
+    listPlans.set(plan, {
+        signal: lifetime.signal, retries: item.retries + 1,
+        ready: (target, headers, transport) => target === page && headers === getRequestHeaders && transport === bus
+            && current.action === 'scheduled' && due && !signal.aborted && performance.now() >= deadline && clock.active,
+        execute: () => update('executed'),
+        confirm: () => current.action === 'executed' && update('recovered'),
+    });
+    return plan;
+}
+
+/** @param {{stage:string, error:unknown, response?:Response}} evidence Diagnostic only; never authorizes a read. */
+export function reportTaskFailure(evidence) {
+    try {
+        const { stage, error, response } = evidence;
+        if (stage === 'list' && error?.code === 'HANDLER_FAILED') {
             const recorded = taskFailures.get(error.id);
             const previous = recorded && history.find(item => item.id === recorded);
             if (previous) return previous;
         }
-        const reason = response ? response.ok ? 'format' : response.status === 409 ? 'conflict' : 'http'
-            : error?.code === 'TIMEOUT' || error?.name === 'TimeoutError' ? 'timeout' : error?.code === 'HANDLER_FAILED' ? 'failed' : 'network';
+        if (!response && (error?.name === 'AbortError' || error?.code === 'CANCELLED')) return;
+        const { status } = metadata(response, false, false);
+        const reason = response ? status < 400 ? 'format' : status === 409 ? 'conflict' : 'http'
+            : error?.name === 'TimeoutError' || error?.code === 'TIMEOUT' ? 'timeout' : error?.code === 'HANDLER_FAILED' ? 'failed' : 'network';
         const outcome = stage === 'list' ? 'failed' : reason === 'conflict' ? 'rejected' : 'unconfirmed';
-        const item = reportRuntimeError({ component: 'tasks', stage, reason, outcome, response, error });
-        if (item && callId) {
-            taskFailures.set(callId, item.id);
-            if (taskFailures.size > capacity) taskFailures.delete(taskFailures.keys().next().value);
-        }
-        return item;
+        return record({ component: 'tasks', stage, reason, outcome, response, error }, false);
     } catch {
         return undefined;
     }

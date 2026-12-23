@@ -1,4 +1,4 @@
-import { reportRuntimeError } from './runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError } from './runtime-errors.js';
 
 const failures = new WeakMap();
 const serviceReasons = new Map(Object.entries({
@@ -420,12 +420,14 @@ export function mountServiceCenter(host) {
             function add(action) {
                 controls.append(button(action, actions[action], async () => {
                     const current = ++operationId;
+                    const ownsScope = captureRuntimeScope();
                     notice.textContent = '';
                     try {
                         const operation = host.manage(item.key, action);
                         render();
                         await operation;
                     } catch (error) {
+                        if (!ownsScope()) return render();
                         const reason = host.failureReason(error) ?? 'failed';
                         if (current !== operationId && reason === 'revoked') return;
                         const failure = reason === 'pending' ? undefined : reportRuntimeError({ component: 'service', stage: 'activate', reason, outcome: 'failed', error });

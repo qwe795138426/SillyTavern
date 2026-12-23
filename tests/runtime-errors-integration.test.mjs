@@ -185,10 +185,11 @@ test('recovery is local only, success and cancellation stay silent; a failed res
     assert.deepEqual(p.actions, ['recover']);
 });
 
-test('the real task list bus preserves the original HTTP evidence across HANDLER_FAILED', async () => {
+test('the real task list bus preserves the original HTTP evidence across HANDLER_FAILED', async t => {
+    t.mock.method(globalThis, 'fetch', async () => new Response(poison, { status: 429 }));
     const pageBus = createRuntimeBus();
     const source = host('st-context');
-    evaluate({ pageBus, ...diagnostics, getRequestHeaders: () => ({}), fetch: async () => new Response(poison, { status: 429 }) },
+    evaluate({ pageBus, ...diagnostics, getRequestHeaders: () => ({}) },
         source.slice(source.indexOf("pageBus.expose('st.server'"), source.indexOf('\n});', source.indexOf("pageBus.expose('st.server'")) + 4));
     await assert.rejects(pageBus.api.call('st.server', 'tasks', { page: 0 }), error => {
         const item = diagnostics.reportTaskFailure({ stage: 'list', error });
@@ -244,7 +245,11 @@ test('dependency polling stays silent until the actual limit; a late helper star
         pending.shift()();
         assert.equal(starts, Number(late));
         assert.equal(p.messages.length, Number(!late));
-        if (!late) assert.match(p.messages[0], /等待助手超时.*任务管理 #E/);
+        if (!late) {
+            assert.equal(p.messages[0], latest().text);
+            assert.match(latest().text, /等待助手超时.*尚未派发.*请检查依赖扩展。#E\d+$/);
+            assert.match(latest().detail, /等待助手超时.*请检查依赖扩展.*任务管理 #E/);
+        }
         assert.equal(pending.length, 0);
     }
 });
@@ -319,7 +324,7 @@ test('registered status macro never exposes malicious exceptions in HTML or diag
 // Exercise the real nested handlers, including the draft recovery and cleanup branches.
 const script = read('../public/script');
 const generate = parse(script, { sourceType: 'module', ecmaVersion: 'latest' }).body.map(n => n.declaration ?? n).find(n => n.id?.name === 'Generate');
-const handlers = generate.body.body.filter(n => ['notifyFailure', 'onError', 'onChatFailure'].includes(n.id?.name)).map(n => script.slice(n.start, n.end)).join('\n');
+const handlers = generate.body.body.filter(n => n.declarations?.[0].id.name === 'ownsScope' || ['notifyFailure', 'onError', 'onChatFailure'].includes(n.id?.name)).map(n => script.slice(n.start, n.end)).join('\n');
 const generationCode = declarations(script, ['GenerationRefusal', 'GenerationTargetError', 'GenerationSaveError', 'generationFailureFlags',
     'ChatSaveDeadline', 'sendGenerationRequest', 'sendStreamingRequest', 'generationNotice']) + '\n' + declarations(host('openai'), ['sendOpenAIRequest']);
 function generationPage(overrides = {}) {
@@ -344,7 +349,9 @@ test('generation: opaque rejections do not forge a save refusal or replace the e
         assert.deepEqual(p.steps, ['unblock']);
         assert.deepEqual(p.downloads, ['private-input']);
         assert.equal(p.messages.length, 1);
-        assert.match(p.messages[0], /生成.*结果未知.*勿重复提交.*任务管理 #E/);
+        assert.equal(p.messages[0], latest().text + ' 点击此提示下载本次输入的文本副本。');
+        assert.match(latest().text, /生成.*操作失败.*结果未知，勿重复提交。#E\d+$/);
+        assert.match(latest().detail, /生成.*结果未知.*核对记录.*勿重复提交.*任务管理 #E/);
         assert.doesNotMatch(p.messages[0], /private|<img|429|deadbeef|尚未派发|已拒绝/);
     }
     const p = generationPage();
@@ -352,7 +359,9 @@ test('generation: opaque rejections do not forge a save refusal or replace the e
     refusal.error.message = poison;
     assert.throws(() => p.onError(refusal), e => e === refusal);
     assert.deepEqual(p.steps, ['finish', 'unblock']);
-    assert.match(p.messages[0], /等待保存超时/);
+    assert.match(p.messages[0], /等待保存超时.*未发送生成请求.*#E\d+/);
+    assert.equal(diagnostics.runtimeErrorFor(refusal), latest());
+    assert.deepEqual([latest().stage, latest().reason, latest().outcome], ['check', 'save_wait', 'not_sent']);
     assert.doesNotMatch(p.messages[0], /private/);
 });
 
@@ -383,7 +392,9 @@ test('non-streaming transport keeps HTTP evidence even for non-JSON bodies, and 
             const ui = generationPage({ modelResponse: observed, responseReason: 'http' });
             assert.throws(() => ui.onError(error), e => e === error);
             assert.deepEqual(ui.steps, ['unblock']);
-            assert.match(ui.messages[0], /HTTP 429.*核对配额和频率.*可能已计费/);
+            assert.equal(ui.messages[0], latest().text + ' 点击此提示下载本次输入的文本副本。');
+            assert.match(latest().text, /HTTP 429.*请求受限.*可能已计费，勿重复提交。#E\d+$/);
+            assert.match(latest().detail, /HTTP 429.*核对配额和频率.*可能已计费.*核对用量.*任务管理 #E/);
             assert.doesNotMatch(ui.messages[0], /private|<img|deadbeef|尚未派发/);
             return true;
         });
@@ -482,7 +493,7 @@ test('a second guard ping can refuse dispatch without a duplicate or an unknown 
         const notices = [];
         const window = { fetch: () => { calls++; } };
         const code = body(host('util/generation-guard')) + '\n' + declarations(script, ['pingServer']);
-        const api = evaluate({ window, location, document: { baseURI: location.href }, generationProtocol: 'local', getRequestHeaders: noop,
+        const api = evaluate({ ...diagnostics, window, location, document: { baseURI: location.href }, generationProtocol: 'local', getRequestHeaders: noop,
             console: { error: noop }, generationNotice: text => notices.push(text), fetch: async () => {
                 if (reason === 'network') throw Error(poison);
                 return new Response(poison, { headers: { 'X-ST-Generation-State': reason, 'X-ST-Generation-Protocol': 'different' } });
@@ -519,7 +530,8 @@ test('Generate: both Chat Completion entry points hand one safe notice to the ow
                 assert.equal(error.message, item.text);
                 assert.throws(() => p.onError(error), e => e === error);
                 assert.deepEqual(p.messages, [item.text + ' 点击此提示下载本次输入的文本副本。']);
-                assert.match(item.text, /生成.*HTTP 502.*可能已计费.*任务管理 #E/);
+                assert.match(item.text, /生成.*HTTP 502.*网关响应异常.*可能已计费，勿重复提交。#E\d+$/);
+                assert.match(item.detail, /生成.*HTTP 502.*可能已计费.*核对用量.*任务管理 #E/);
                 assert.doesNotMatch(item.text, /private|<img|https?:/);
                 assert.equal(diagnostics.reportRuntimeError({ component: 'generation', stage: 'check', reason: 'failed', outcome: 'failed', error }), item);
                 return true;
@@ -542,8 +554,11 @@ test('Chat Completion: local save refusal and target version exception bypass tr
             assertTarget() { throw error; }, onChatFailure: p.onChatFailure,
         }), e => e === error);
         assert.throws(() => p.onError(error), e => e === error);
-        assert.equal(latest(), before);
+        if (!save) assert.equal(latest(), before);
         if (save) {
+            assert.equal(latest(), diagnostics.runtimeErrorFor(error));
+            assert.deepEqual([latest().component, latest().stage, latest().reason, latest().outcome], ['generation', 'check', 'save_unknown', 'not_sent']);
+            assert.ok(p.messages[0].includes(latest().text));
             assert.deepEqual(p.steps, ['finish', 'unblock']);
             assert.equal(p.messages.length, 1);
             assert.match(p.messages[0], /未发送生成请求/);
@@ -599,7 +614,9 @@ for (const command of ['generateRawCallback', 'generateCallback']) {
                 assert.deepEqual(steps, ['lock', command === 'generateRawCallback' ? 'remove' : 'unblock', 'unlock', 'flush']);
                 assert.deepEqual([checks, posts, records, messages.length], [1, mode === 'preflight' ? 0 : 1, 1, 1]);
                 assert.equal(messages[0][0], latest().text);
-                assert.match(latest().text, /任务管理 #E/);
+                assert.match(latest().text, mode === 'preflight' ? /版本不兼容.*尚未派发.*保留草稿并刷新。#E\d+$/
+                    : mode === 'network' ? /连接异常.*可能已计费，勿重复提交。#E\d+$/ : /响应格式错误.*可能已计费，勿重复提交。#E\d+$/);
+                assert.match(latest().detail, mode === 'preflight' ? /尚未派发.*任务管理 #E/ : /可能已计费.*核对用量.*任务管理 #E/);
                 assert.equal(latest().reason, mode === 'preflight' ? 'protocol' : mode);
                 assert.doesNotMatch(JSON.stringify([messages, diagnostics.recentRuntimeErrors()]), /private|<img|https?:|SyntaxError|TypeError|Generation unavailable/);
                 assert.deepEqual(logs, []);
@@ -627,4 +644,247 @@ test('generation commands retain the legacy notice for other failures with ident
     }, commandCode + '\nreturn [generateRawCallback, generateCallback];');
     for (const run of commands) assert.equal(await run({}, 'synthetic'), '');
     assert.deepEqual(messages, [other.message, other.message]);
+});
+
+test('managed warnings distinguish operations on one reply, even with the same receipt outcome', async () => {
+    const p = page(action => action === 'claim' ? Response.json({ state: 'unknown' }) : undefined);
+    const ops = ['anima.status', 'anima.summary'];
+    for (const op of ops) p.registerBackgroundEffect(op, () => true, () => assert.fail('No dispatch'));
+    for (let i = 0; i < 2; i++) {
+        p.schedulePluginEffects(p.context.chat.at(-1), ops);
+        await p.processBackgroundEffects();
+    }
+    assert.deepEqual(p.actions, Array(4).fill('claim'));
+    assert.equal(p.messages.length, 2);
+    assert.match(p.messages[0], /自动状态.*可能已计费.*#E/);
+    assert.match(p.messages[1], /总结.*可能已计费.*#E/);
+    assert.equal(p.calls(), 0);
+});
+
+test('group save uses only the pre-write allowlist; losing an ACK cannot retry or lose the owner notice', async () => {
+    const code = declarations(host('group-chats'), ['saveGroupChat', 'writeGroupChat']);
+    for (const status of [0, 200, 400, 401, 403, 409, 413, 429, 500, 524]) {
+        let calls = 0;
+        const session = {}, notices = [];
+        const notify = text => { notices.push(text); throw Error(poison); };
+        const { ChatSaveDeadline } = generationPage({ toastr: { warning: notify, error: notify }, fetch: async () => {
+            calls++;
+            if (!status) throw Error(poison);
+            return Response.json({ error: poison }, { status });
+        } });
+        const save = evaluate({ ...diagnostics, ChatSaveDeadline, chatLoadFailed: false, isChatLoading: false,
+            groups: [{ id: 'g', chat_id: 'one' }], getGroupSaveSession: () => session, groupChatLoadGeneration: 1,
+            selected_group: 'g', watchChatLoads: () => () => false, chat: [], chat_metadata: {}, getRequestHeaders: noop,
+            compressRequest: async value => value, t: String.raw }, `${code}\nreturn saveGroupChat;`);
+        assert.equal(await save('g', true), false);
+        const rejected = [400, 401, 403, 409, 413].includes(status);
+        assert.equal(calls, 1);
+        assert.equal(session.pending, undefined);
+        assert.equal(session.saveUnknown, !rejected);
+        const item = latest();
+        assert.deepEqual([item.status, item.outcome], [status || undefined, rejected ? 'rejected' : 'unconfirmed']);
+        assert.deepEqual(notices, [item.text]);
+        assert.doesNotMatch(item.text + item.detail, /计费|private|<img/);
+        if (!rejected) {
+            assert.equal(await save('g', true), false);
+            assert.equal(calls, 1);
+        }
+    }
+});
+
+const saveRuntime = declarations(script, ['ChatSaveDeadline', 'GenerationSaveError', 'saveGenerationResult', 'saveChatConditional', 'writeConditionalChat', 'writeChatSnapshot'])
+    + '\n' + declarations(host('group-chats'), ['saveGroupChat', 'writeGroupChat']);
+for (const group of [false, true]) for (const posted of [false, true]) for (const broken of [false, true]) {
+    test(`save deadline: ${group ? 'group' : 'solo'} ${posted ? 'late ACK' : 'compression wait'}, throwing toast=${broken}`, async () => {
+        const session = { version: 'v1' }, chat = [{ mes: 'synthetic' }], calls = [], notices = [], downloads = [];
+        const gate = Promise.withResolvers(), timers = new Map();
+        const api = evaluate({ ...diagnostics, chat, chat_metadata: {}, unconfirmedMessages: new WeakSet(), chatLoadGeneration: 1,
+            loadedChat: session, characters: [{ avatar: 'A.png', chat: 'one' }], this_chid: 0, selected_group: group ? 'g' : null,
+            getCurrentChatId: () => 'one', getChatVersion: () => session.version, chatSnapshot: () => 'snapshot', streamingProcessor: null,
+            isChatSaving: false, chatLoadFailed: false, isChatLoading: false, areChatSavesPaused: false, cancelDebouncedChatSave: noop,
+            groups: [{ id: 'g', chat_id: 'one' }], getGroupSaveSession: () => session, groupChatLoadGeneration: 1,
+            watchChatLoads: () => () => false, getRequestHeaders: noop, compressRequest: request => posted ? request : gate.promise,
+            setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout: fn => timers.delete(fn),
+            fetch(url) { calls.push(url); return gate.promise; }, download: (...args) => downloads.push(args),
+            toastr: { warning(text, _, options) { notices.push({ text, options }); if (broken) throw Error(poison); } },
+        }, `${saveRuntime}\nreturn { saveGenerationResult, saving: () => isChatSaving };`);
+        const saving = api.saveGenerationResult(chat[0]);
+        await new Promise(resolve => setImmediate(resolve));
+        const lock = session.pending;
+        assert.ok(lock && api.saving());
+        assert.deepEqual([...timers.values()], [30000]);
+        const routes = posted ? [group ? '/api/chats/group/save' : '/api/chats/save'] : [];
+        assert.deepEqual(calls, routes);
+        timers.keys().next().value();
+        await assert.rejects(saving, error => {
+            assert.equal(error.name, 'GenerationSaveError');
+            assert.equal(error.cause.code, posted ? 'save_result_unknown' : 'save_wait_timeout');
+            assert.equal(diagnostics.runtimeErrorFor(error.cause), latest());
+            return true;
+        });
+        const item = latest();
+        assert.deepEqual([item.component, item.stage, item.reason, item.outcome], ['save', posted ? 'save' : 'check', 'timeout', posted ? 'unconfirmed' : 'not_sent']);
+        assert.match(item.text, posted ? /已提交，结果未知，勿重复提交，请核对聊天。#E\d+$/ : /本次尚未写入.*#E\d+$/);
+        assert.match(item.detail, posted ? /已提交聊天保存.*结果未知.*不自动重发/ : /本次写入未发送.*不自动重发/);
+        assert.equal(notices.length, 1);
+        assert.ok(notices[0].text.includes(item.text));
+        assert.doesNotMatch(notices[0].text, /计费|private|<img/);
+        if (!broken) {
+            notices[0].options.onclick();
+            assert.deepEqual(downloads, [[JSON.stringify(chat[0]), 'generation-result.json', 'application/json']]);
+        }
+        if (posted) {
+            assert.equal(session.pending, lock);
+            assert.ok(api.saving() && session.saveUnknown);
+        }
+        gate.resolve(Response.json({ ok: true, version: 'v2' }));
+        await lock;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(!api.saving() && !session.pending && !session.saveUnknown);
+        assert.equal(session.version, posted && !group ? 'v2' : 'v1');
+        assert.equal(timers.size, 0);
+        assert.equal(notices.length, 1);
+        assert.equal(latest(), item);
+        assert.deepEqual(calls, routes);
+    });
+}
+
+test('host account and chat ownership signals invalidate histories without a timer or user interaction', async t => {
+    const resets = [];
+    t.after(diagnostics.subscribeRuntimeScope(denied => resets.push(denied)));
+    const chat = evaluate({ ...diagnostics, chatLoadCount: 0 }, declarations(script, ['startChatLoad', 'watchChatLoads']) + '\nreturn startChatLoad;');
+    let response;
+    const user = evaluate({ ...diagnostics, currentUser: { handle: 'one' }, accountsEnabled: true, getRequestHeaders: noop,
+        fetch: async () => response, $: () => ({ toggle: noop }), console: { error: noop }, isAdmin: noop,
+    }, declarations(host('user'), ['getCurrentUser', 'extendUserSession']) + '\nreturn { getCurrentUser, extendUserSession };');
+    const seed = () => diagnostics.reportRuntimeError({ component: 'save', stage: 'save', reason: 'storage', outcome: 'unconfirmed' });
+    const first = seed();
+    response = Response.json({ handle: 'one' });
+    await user.getCurrentUser();
+    assert.equal(latest(), first);
+    response = Response.json({ handle: 'two' });
+    await user.getCurrentUser();
+    assert.equal(latest(), undefined);
+    seed();
+    chat();
+    assert.equal(latest(), undefined);
+    for (const check of [user.getCurrentUser, user.extendUserSession]) {
+        seed();
+        response = new Response('', { status: 403 });
+        await check();
+        assert.equal(latest(), undefined);
+    }
+    assert.deepEqual(resets, [false, false, true, true]);
+});
+
+for (const group of [false, true]) test(`save barrier: ${group ? 'group' : 'solo'} pending owner and previous unknown never start another write`, async () => {
+    const session = {}, pending = new Promise(noop);
+    session.pending = pending;
+    const calls = [], chat = [];
+    const save = evaluate({ ...diagnostics, selected_group: group ? 'g' : null, loadedChat: session, getGroupSaveSession: () => session,
+        this_chid: 0, isChatSaving: true, chat, chatLoadGeneration: 1, isChatLoading: false, chatLoadFailed: false, areChatSavesPaused: false,
+        getCurrentChatId: () => 'one', waitUntilCondition: async () => { throw Error(poison); }, DEFAULT_SAVE_EDIT_TIMEOUT: 1000,
+        fetch: (...args) => calls.push(args),
+    }, `${saveRuntime}\nreturn async unknown => { isChatSaving = !unknown; return saveChatConditional({ throwOnFailure: true }); };`);
+    for (const unknown of [false, true]) {
+        session.saveUnknown = unknown;
+        await assert.rejects(save(unknown), error => {
+            assert.equal(error.code, unknown ? 'save_result_unknown' : 'save_wait_timeout');
+            assert.equal(diagnostics.runtimeErrorFor(error), latest());
+            return true;
+        });
+        assert.deepEqual([latest().stage, latest().reason, latest().outcome], ['check', unknown ? 'save_unknown' : 'timeout', 'not_sent']);
+        assert.match(latest().text, unknown ? /上次保存结果未知.*本次写入未发送.*#E/ : /等待超时.*本次尚未写入.*#E/);
+        assert.doesNotMatch(latest().detail, /计费|private|已提交/);
+        assert.equal(session.pending, pending);
+        assert.equal(session.saveUnknown, unknown);
+        assert.deepEqual(calls, []);
+    }
+});
+
+const inputSave = generate.body.body.find(node => node.type === 'TryStatement' && script.slice(node.start, node.end).includes('await saveUserMessage('));
+const inputCode = script.slice(script.indexOf('let draftFailure;', generate.start), inputSave.end);
+const sendCode = declarations(script, ['UserMessageSaveError', 'saveUserMessage', 'sendMessageAsUser', 'generationNotice']);
+for (const status of [413, 409]) for (const broken of [false, true]) {
+    test(`Generate group input: HTTP ${status} has one draft owner, throwing toast=${broken}`, async () => {
+        diagnostics.invalidateRuntimeScope();
+        const session = {}, chat = [], notices = [], calls = [], downloads = [], steps = [];
+        const box = { value: '', dispatchEvent: noop };
+        const notify = (text, _, options) => { notices.push({ text, options }); if (broken) throw Error(poison); };
+        const api = evaluate({ ...diagnostics, chat, chat_metadata: {}, selected_group: 'g', getGroupSaveSession: () => session,
+            groups: [{ id: 'g', chat_id: 'one' }], groupChatLoadGeneration: 1, watchChatLoads: () => () => false,
+            getCurrentChatId: () => 'one', this_chid: 0, characters: [], chatLoadGeneration: 1, unconfirmedMessages: new WeakSet(),
+            chatLoadFailed: false, isChatLoading: false, isChatSaving: false, areChatSavesPaused: false, cancelDebouncedChatSave: noop,
+            chatSnapshot: () => 'snapshot', compressRequest: async request => request, getRequestHeaders: noop,
+            getRegexedString: text => text, regex_placement: {}, substituteParams: text => text, getMessageTimeStamp: noop,
+            power_user: { personas: {} }, name1: 'User', user_avatar: '', populateFileAttachment: noop, statMesProcess: noop,
+            document: { getElementById: () => box }, toastr: { warning: notify, error: notify }, t: String.raw,
+            fetch: async url => { calls.push(url); return Response.json({ error: poison }, { status }); },
+            download: (...args) => downloads.push(args), unblockGeneration: () => steps.push('unblock'), showSwipeButtons: () => steps.push('swipes'),
+        }, `${saveRuntime}\n${sendCode}\nreturn { saving: () => isChatSaving, async generate(textareaText) {
+            const ownsScope = captureRuntimeScope(), ownsInput = () => true, type = 'normal', messageBias = '', dryRun = false, automatic_trigger = false, depth = 0;
+            ${inputCode}
+            await fetch('/model');
+        } };`);
+        await assert.rejects(api.generate('private draft'), error => error.name === 'UserMessageSaveError' && error.saveNotified && !error.cause);
+        assert.deepEqual([api.saving(), session.pending, session.saveUnknown], [false, undefined, false]);
+        assert.deepEqual(calls, ['/api/chats/group/save']);
+        assert.deepEqual(steps, ['unblock', 'swipes']);
+        assert.equal(box.value, 'private draft');
+        assert.equal(notices.length, 1);
+        assert.equal(diagnostics.recentRuntimeErrors().length, 1);
+        assert.deepEqual([latest().status, latest().outcome], [status, 'rejected']);
+        assert.ok(notices[0].text.includes(latest().text));
+        assert.match(notices[0].text, new RegExp(`HTTP ${status}.*#E\\d+.*未请求模型.*点击此提示下载`));
+        assert.doesNotMatch(notices[0].text, /private|<img|计费/);
+        notices[0].options.onclick();
+        assert.deepEqual(downloads, [['private draft', 'draft.txt', 'text/plain']]);
+    });
+}
+
+test('late Chat Completion and managed claim failures leave no diagnostic or notice in the next scope', async () => {
+    const gate = Promise.withResolvers();
+    const p = generationPage({ main_api: 'openai', oai_settings: {}, chat_completion_sources: { VERTEXAI: 'vertexai' },
+        getChatCompletionModel: noop, eventSource: { emit: noop }, event_types: {}, fetchGeneration: () => gate.promise,
+        createGenerationParameters: () => ({ stream: false, generate_data: { chat_completion_source: 'vertexai' } }) });
+    const effect = page(() => gate.promise);
+    effect.registerBackgroundEffect(op, () => true, () => assert.fail('no dispatch'));
+    const claim = effect.run();
+    const send = p.sendGenerationRequest('normal', { prompt: [] }, { onChatFailure: p.onChatFailure });
+    await new Promise(resolve => setImmediate(resolve));
+    diagnostics.invalidateRuntimeScope();
+    gate.resolve(new Response(poison, { status: 500 }));
+    await claim;
+    await assert.rejects(send, error => {
+        assert.ok(diagnostics.hasChatCompletionNotice(error));
+        assert.throws(() => p.onError(error), e => e === error);
+        return true;
+    });
+    assert.deepEqual(effect.actions, ['claim']);
+    assert.deepEqual([p.messages, effect.messages, diagnostics.recentRuntimeErrors(), p.steps], [[], [], [], ['unblock']]);
+});
+
+for (const group of [true, false]) test(`late ${group ? 'group' : 'solo'} result save still rejects and releases only its original lock`, async () => {
+    const gate = Promise.withResolvers(), session = { version: 'v1' }, chat = [{ mes: 'old' }], notices = [], calls = [];
+    const notify = text => notices.push(text);
+    const api = evaluate({ ...diagnostics, chat, chat_metadata: {}, unconfirmedMessages: new WeakSet(), chatLoadGeneration: 1,
+        loadedChat: session, characters: [{ avatar: 'A.png', chat: 'one' }], this_chid: 0, selected_group: group ? 'g' : null,
+        getCurrentChatId: () => 'one', getChatVersion: () => session.version, chatSnapshot: () => 'snapshot', streamingProcessor: null,
+        isChatSaving: false, chatLoadFailed: false, isChatLoading: false, areChatSavesPaused: false, cancelDebouncedChatSave: noop,
+        groups: [{ id: 'g', chat_id: 'one' }], getGroupSaveSession: () => session, groupChatLoadGeneration: 1,
+        watchChatLoads: () => () => false, getRequestHeaders: noop, compressRequest: request => request, t: String.raw,
+        fetch(url) { calls.push(url); return gate.promise; }, toastr: { warning: notify, error: notify },
+    }, `${saveRuntime}\nreturn { saveGenerationResult, saving: () => isChatSaving };`);
+    const saving = api.saveGenerationResult(chat[0]);
+    await new Promise(resolve => setImmediate(resolve));
+    const lock = session.pending;
+    assert.ok(lock && api.saving());
+    diagnostics.invalidateRuntimeScope();
+    const fresh = diagnostics.reportRuntimeError({ component: 'tasks', stage: 'list', reason: 'network', outcome: 'failed' });
+    assert.ok(session.pending === lock && api.saving());
+    gate.resolve(new Response(poison, { status: 500 }));
+    await assert.rejects(saving, error => error.name === 'GenerationSaveError' && error.cause.code === 'save_result_unknown');
+    assert.deepEqual(calls, [group ? '/api/chats/group/save' : '/api/chats/save']);
+    assert.deepEqual([api.saving(), session.pending, session.saveUnknown], [false, undefined, true]);
+    assert.deepEqual([notices, diagnostics.recentRuntimeErrors()], [[], [fresh]]);
 });

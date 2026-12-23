@@ -1,19 +1,36 @@
-import * as diagnostics from '../public/scripts/runtime-errors.js';
+import { pageBus, runtimeEvents } from '../public/scripts/util/runtime-bus.js';
 // Synthetic DOM and deterministic monotonic time; exercise both real clients together.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { parse } from 'acorn';
 import { setImmediate as tick } from 'node:timers/promises';
 
-const source = ['util/background-polling', 'background-generation', 'task-panel'].map(file =>
-    readFileSync(new URL(`../public/scripts/${file}.js`, import.meta.url), 'utf8')
-        .replace(/^import .*;$/gm, '').replace(/^export /gm, '')).join('\n');
+const body = file => readFileSync(new URL(`../public/scripts/${file}.js`, import.meta.url), 'utf8')
+    .replace(/^import .*;$/gm, '').replace(/^export /gm, '');
+// Keep transport, shared clock and policy in the same synthetic page.
+const source = `${body('util/background-polling')}
+const diagnostics = (() => {
+    ${body('runtime-errors').replace("await import('./util/runtime-bus.js')", '{ pageBus: testBus }')}
+    return { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList, fetchTaskList };
+})();
+const { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList } = diagnostics;
+${body('background-generation')}
+${body('task-panel')}`;
+const origin = 'http://127.0.0.1';
+class TaskResponse extends Response {
+    get url() { return origin + '/api/background-generation/tasks'; }
+    get status() { return super.status; }
+    get headers() { return super.headers; }
+}
 
 function page() {
     class Node extends EventTarget {
         children = [];
         style = {};
         setAttribute() {}
+        removeAttribute() {}
+        querySelectorAll(tag) { return this.all().filter(node => node.tag === tag); }
         append(...children) { this.children.push(...children); }
         replaceChildren(...children) { this.children = children; }
         remove() { body.children = body.children.filter(child => child !== this); }
@@ -27,14 +44,14 @@ function page() {
     const send = { before(panel) { panel.isConnected = true; body.append(panel); } };
     const find = text => body.all().find(item => item.textContent === text);
     const document = Object.assign(new EventTarget(), {
-        hidden: false, body, createElement: () => new Node(),
+        hidden: false, body, createElement: tag => Object.assign(new Node(), { tag }),
         getElementById: id => ({ option_tasks: entry, background_generation: checkbox, send_form: send })[id] ?? body.children.find(item => item.id === id),
     });
     const window = Object.assign(new EventTarget(), { confirm: () => true });
     const timers = new Map(), calls = [], handlers = [];
     let time = 0, seq = 0;
     const scope = {
-        ...diagnostics,
+        Response: TaskResponse, globalThis: { location: { origin } }, testBus: pageBus,
         document, window, performance: { now: () => time },
         setTimeout(fn, delay) { timers.set(++seq, { fn, at: time + delay }); return seq; },
         clearTimeout(id) { timers.delete(id); },
@@ -45,11 +62,11 @@ function page() {
         getChatVersion: () => 'v1', isGenerating: () => false, syncRemoteChat() {},
         async fetch(url, options) {
             const { promise, resolve, reject } = Promise.withResolvers();
-            calls.push({ time, url, ...options, reject, resolve, body: JSON.parse(options.body), answer: data => resolve({ ok: true, headers: { get: () => 'v1' }, json: () => data }) });
+            calls.push({ time, url, ...options, reject, resolve, body: JSON.parse(options.body), answer: data => resolve(url.endsWith('/tasks') ? new TaskResponse(JSON.stringify(data)) : { ok: true, headers: { get: () => 'v1' }, json: () => data }) });
             return promise; // deliberately ignore abort, even after a fresh request starts
         },
     };
-    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { initTaskPanel, initBackgroundGeneration, installBackgroundScheduling };`)(...Object.values(scope));
+    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { diagnostics, initTaskPanel, initBackgroundGeneration, installBackgroundScheduling };`)(...Object.values(scope));
     return { ...api, ...scope, entry, find, timers, calls, handlers,
         init() { api.initBackgroundGeneration(); api.initTaskPanel(() => ({ test: 'list' })); },
         hide(hidden) { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); },
@@ -82,7 +99,7 @@ test('one timer preserves independent deadlines, pagination, status id and clean
     assert.deepEqual(status.body, { action: 'status', avatar: 'A.png', file: 'a' });
     assert.equal(tasks.url, endpoint + '/tasks');
     assert.deepEqual(tasks.body, { action: 'list', page: 0 });
-    assert.deepEqual([status.headers.test, tasks.headers.test], ['status', 'list']);
+    assert.deepEqual([status.headers.test, tasks.headers.get('test')], ['status', 'list']);
     status.answer(idle);
     tasks.answer(list('a'));
     await tick();
@@ -190,6 +207,10 @@ test('a lost cancel ACK resumes status only; the overlapping read cannot replace
     assert.ok(previous.signal.aborted);
     p.calls.at(-1).reject(Error('lost'));
     await tick();
+    const [cancel] = p.diagnostics.recentRuntimeErrors();
+    assert.equal(cancel.stage, 'cancel');
+    assert.equal(cancel.outcome, 'unconfirmed');
+    assert.doesNotMatch(cancel.text, /计费/);
     previous.answer({ state: 'running', id: 'late' });
     await tick();
     await p.advance(1500);
@@ -259,7 +280,7 @@ test('panel cancellation and list failures stay separate; a hidden late rejectio
     await tick();
     p.calls.at(-1).reject(Error('private-list'));
     await tick();
-    const [listError, cancelError] = diagnostics.recentRuntimeErrors();
+    const [listError, cancelError] = p.diagnostics.recentRuntimeErrors();
     assert.deepEqual([listError.stage, cancelError.stage, cancelError.outcome], ['list', 'cancel', 'unconfirmed']);
     assert.ok(p.find(`${cancelError.text} · ${listError.text}`));
     assert.doesNotMatch(JSON.stringify([listError, cancelError]), /private/);
@@ -267,7 +288,7 @@ test('panel cancellation and list failures stay separate; a hidden late rejectio
     p.hide(true);
     p.calls.at(-1).reject(Error('late'));
     await tick();
-    assert.equal(diagnostics.recentRuntimeErrors()[0], listError);
+    assert.equal(p.diagnostics.recentRuntimeErrors()[0], listError);
     assert.equal(p.calls.filter(item => item.body.action === 'cancel').length, 1);
 });
 
@@ -280,13 +301,302 @@ test('an explicit review rejection remains visible after the follow-up list and 
     p.calls[1].answer(rows);
     await tick();
     p.find('已核对用量').click();
-    p.calls.at(-1).resolve(new Response('private', { status: 409 }));
+    p.calls.at(-1).resolve(new TaskResponse('private', { status: 409 }));
     await tick();
     p.calls.at(-1).answer(rows);
     await tick();
-    const item = diagnostics.recentRuntimeErrors()[0];
+    const item = p.diagnostics.recentRuntimeErrors()[0];
     assert.deepEqual([item.stage, item.reason, item.status, item.outcome], ['review', 'conflict', 409, 'rejected']);
     assert.ok(p.find(item.text));
     assert.doesNotMatch(item.text, /private/);
     assert.equal(p.calls.filter(c => c.body.action === 'review').length, 1);
 });
+
+for (const bus of [undefined, pageBus.api]) test(`list ${bus ? 'bus' : 'direct'}: stale rows, paused Retry-After and verified recovery on the shared clock`, async t => {
+    const p = page();
+    const headers = () => ({ test: 'list' });
+    if (bus) {
+        const source = body('st-context');
+        const start = source.indexOf("pageBus.expose('st.server'");
+        const registration = Function('pageBus', 'fetchTaskList', 'getRequestHeaders', 'return ' + source.slice(start, source.indexOf('\n});', start) + 4))(pageBus, p.diagnostics.fetchTaskList, headers);
+        t.after(registration.dispose);
+    }
+    t.after(p.initTaskPanel(headers, bus));
+    p.entry.click();
+    await tick();
+    const rows = list('old');
+    Object.assign(rows.tasks[0].generation, { phase: 'unknown', reviewKey: 'review' });
+    rows.tasks[0].plugins.push({ op: 'anima.status', recoverUntil: Date.now() + 60000 });
+    p.calls[0].answer(rows);
+    await tick();
+    const buttons = ['取消生成', '已核对用量', '恢复已校验状态（不调用模型）'].map(p.find);
+    await p.advance(5000);
+    p.calls[1].resolve(new TaskResponse('private', { status: 429, headers: { 'Retry-After': '13', 'X-ST-Request-Id': 'abcd1234-123' } }));
+    await tick();
+    const latest = () => p.diagnostics.recentRuntimeErrors()[0];
+    assert.equal(latest().action, 'scheduled');
+    assert.match(latest().text, /13 秒后重查/);
+    assert.match(latest().detail, /HTTP 429.*#abcd1234-123.*建议至少等待 13 秒.*实际：已标旧并禁用操作/);
+    assert.ok(p.find('A / old') && !p.find('列表已过期，请勿按旧状态操作。').hidden);
+    p.find('列表已过期，请勿按旧状态操作。').hidden = true; // DOM changes cannot reauthorize a row.
+    for (const node of buttons) {
+        assert.equal(node.disabled, true);
+        node.disabled = false;
+        node.onclick();
+    }
+    assert.equal(p.calls.length, 2);
+    assert.equal(p.timers.size, 1);
+    await p.advance(5000);
+    p.hide(true);
+    assert.equal(latest().action, 'paused');
+    assert.equal(p.timers.size, 0);
+    await p.advance(2000);
+    p.hide(false);
+    assert.equal(latest().action, 'scheduled');
+    assert.equal(latest().pauses, 1);
+    await p.advance(5999);
+    assert.equal(p.calls.length, 2);
+    await p.advance(1);
+    assert.equal(latest().action, 'executed');
+    assert.equal(latest().retries, 1);
+    assert.equal(p.calls.length, 3);
+    p.calls.at(-1).answer(list('new'));
+    await tick();
+    assert.equal(latest().action, 'recovered');
+    assert.ok(p.find('A / new'));
+    buttons[0].onclick();
+    await p.advance(5000);
+    assert.deepEqual(p.calls.map(call => call.body.action), ['list', 'list', 'list', 'list']);
+});
+
+test('exhaustion is terminal across visibility and reopen, manual refresh alone restarts reads', async () => {
+    const p = page();
+    p.initTaskPanel(() => ({}));
+    p.entry.click();
+    for (const delay of [10000, 20000, 40000]) {
+        p.calls.at(-1).reject(new TypeError('offline'));
+        await tick();
+        const before = p.calls.length;
+        await p.advance(delay - 1);
+        assert.equal(p.calls.length, before);
+        await p.advance(1);
+        assert.equal(p.calls.length, before + 1);
+    }
+    p.calls.at(-1).reject(new TypeError('offline'));
+    await tick();
+    const latest = () => p.diagnostics.recentRuntimeErrors()[0];
+    assert.deepEqual([latest().action, latest().retries], ['stopped', 3]);
+    p.hide(true); p.hide(false);
+    p.find('关闭').click(); p.entry.click();
+    await p.advance(120000);
+    assert.equal(p.calls.length, 4);
+    assert.equal(p.timers.size, 0);
+    p.find('刷新').click();
+    p.calls.at(-1).answer(list('fresh'));
+    await tick();
+    assert.ok(p.find('A / fresh'));
+    assert.equal(latest().action, 'stopped');
+    await p.advance(5000);
+    assert.equal(p.calls.length, 6);
+});
+
+for (const change of ['刷新', '下一页', '关闭', 'account', '401', '403']) test(`stale view invalidation: ${change}`, async () => {
+    const p = page();
+    let account = 'one';
+    p.initTaskPanel(() => ({ account }));
+    p.entry.click();
+    p.calls[0].answer({ ...list('old'), requests: [{ id: 'obsolete', steps: [] }] });
+    await tick();
+    const cancel = p.find('取消生成');
+    await p.advance(5000);
+    p.calls[1].resolve(new TaskResponse('private', { status: Number(change) || 503 }));
+    await tick();
+    const latest = () => p.diagnostics.recentRuntimeErrors()[0];
+    if (change === 'account') account = 'two';
+    else if (!Number(change)) p.find(change).click();
+    cancel.onclick();
+    if (change === '刷新' || change === '下一页') {
+        assert.equal(p.calls[2].body.page, Number(change === '下一页'));
+        if (change === '下一页') assert.ok(!p.find('A / old'));
+        p.calls[2].answer(list('new'));
+        await tick();
+        cancel.onclick();
+        p.find('关闭').click();
+    }
+    await p.advance(60000);
+    if (change === 'account') assert.deepEqual(p.diagnostics.recentRuntimeErrors(), []);
+    else assert.equal(latest().action, 'stopped');
+    assert.equal(p.calls.length, ['刷新', '下一页'].includes(change) ? 3 : 2);
+    assert.ok(!p.find('A / old'));
+    assert.ok(!p.document.body.all().some(node => node.textContent?.includes('obsolete')));
+    assert.ok(p.calls.every(call => call.body.action === 'list'));
+});
+
+test('interrupted retry ignores late success and does not restart on visibility', async () => {
+    const p = page();
+    p.initTaskPanel(() => ({}));
+    p.entry.click();
+    p.calls[0].reject(new TypeError());
+    await tick();
+    await p.advance(10000);
+    p.hide(true); p.hide(false);
+    assert.ok(p.calls[1].signal.aborted);
+    p.calls[1].answer(list('obsolete'));
+    await tick();
+    await p.advance(60000);
+    assert.ok(!p.find('A / obsolete'));
+    assert.equal(p.diagnostics.recentRuntimeErrors()[0].action, 'stopped');
+    assert.equal(p.calls.length, 2);
+});
+
+for (const change of ['closed', 'exhausted', 'pending', '401', '403', 'logout']) test(`task ownership: ${change} clears open and collapsed diagnostics, including queued bus events`, async t => {
+    const p = page();
+    let owner = 'one';
+    const headers = () => ({ account: owner });
+    const server = pageBus.expose('st.server', 1, { tasks: ({ page }, context) => p.diagnostics.fetchTaskList(page, headers(), context) });
+    t.after(server.dispose);
+    t.after(p.initTaskPanel(headers, pageBus.api, { scope: () => owner }));
+    const text = () => p.document.body.all().map(node => node.textContent).join('\n');
+    const expand = () => p.document.body.querySelectorAll('details').forEach(node => node.dispatchEvent(new Event('toggle')));
+    p.entry.click();
+    await tick();
+    p.calls[0].answer({ ...list('old-task'), requests: [{ id: 'old-request', steps: [] }] });
+    runtimeEvents.emit('save', { code: 'old-event' });
+    const old = p.diagnostics.reportRuntimeError({ component: 'generation', stage: 'response', reason: 'http', outcome: 'unknown',
+        response: new TaskResponse('', { status: 503, headers: { 'X-ST-Request-Id': 'deadbeef-123' } }) });
+    await tick();
+    expand();
+    for (const key of ['old-task', 'old-event', 'old-request', 'deadbeef-123']) assert.ok(text().includes(key), key);
+    const cancel = p.find('取消生成');
+    if (change === 'closed') {
+        p.find('关闭').click();
+        owner = 'two';
+    } else if (Number(change)) {
+        await p.advance(5000);
+        p.calls.at(-1).resolve(new TaskResponse('', { status: Number(change) }));
+        await tick();
+        assert.match(text(), new RegExp(`HTTP ${change}`));
+        assert.equal(p.diagnostics.recentRuntimeErrors().length, 1);
+    } else {
+        if (change === 'exhausted') {
+            await p.advance(5000);
+            for (const delay of [10000, 20000, 40000, 0]) {
+                p.calls.at(-1).reject(new TypeError());
+                await tick();
+                await p.advance(delay);
+            }
+            assert.equal(p.diagnostics.recentRuntimeErrors()[0].action, 'stopped');
+            assert.equal(p.timers.size, 0);
+            assert.ok(p.find('A / old-task'));
+        }
+        if (change === 'pending') await p.advance(5000);
+        runtimeEvents.emit('save', { code: 'old-queued' });
+        owner = 'two';
+        p.diagnostics.invalidateRuntimeScope({ denied: change === 'logout' });
+        assert.equal(p.document.getElementById('task_panel'), undefined);
+        assert.deepEqual(p.diagnostics.recentRuntimeErrors(), []);
+        if (change === 'pending') {
+            assert.ok(p.calls.at(-1).signal.aborted);
+            p.calls.at(-1).answer(list('old-late'));
+        }
+    }
+    if (!p.document.getElementById('task_panel')) p.entry.click();
+    await tick();
+    expand();
+    assert.doesNotMatch(text(), /old-|deadbeef-123/);
+    assert.ok(!p.diagnostics.recentRuntimeErrors().some(item => item.id === old.id));
+    const count = p.calls.length;
+    cancel.onclick();
+    if (['401', '403', 'logout', 'exhausted'].includes(change)) {
+        await p.advance(120000);
+        assert.equal(p.calls.length, count);
+        p.find('刷新').click();
+        await tick();
+    }
+    p.calls.at(-1).answer(list('fresh'));
+    await tick();
+    runtimeEvents.emit('save', { code: 'fresh-event' });
+    await tick();
+    expand();
+    assert.ok(p.find('A / fresh'));
+    assert.match(text(), /fresh-event/);
+    assert.doesNotMatch(text(), /old-|deadbeef-123/);
+    assert.ok(p.calls.every(call => call.body.action === 'list'));
+});
+
+for (const action of ['cancel', 'review']) test(`task ownership: ${action} refusal clears prior evidence without a follow-up read`, async t => {
+    const p = page();
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    const rows = list('old-task');
+    Object.assign(rows.tasks[0].generation, { phase: 'unknown', reviewKey: 'review' });
+    p.calls[0].answer({ ...rows, requests: [{ id: 'old-request', steps: [] }] });
+    await tick();
+    p.diagnostics.reportRuntimeError({ component: 'generation', stage: 'response', reason: 'http', outcome: 'unknown',
+        response: new TaskResponse('', { status: 500, headers: { 'X-ST-Request-Id': 'deadbeef-123' } }) });
+    const control = p.find(action === 'cancel' ? '取消生成' : '已核对用量');
+    control.click();
+    p.calls.at(-1).resolve(new TaskResponse('', { status: 403 }));
+    await tick();
+    control.onclick();
+    await p.advance(120000);
+    p.document.body.querySelectorAll('details').forEach(node => node.dispatchEvent(new Event('toggle')));
+    assert.doesNotMatch(p.document.body.all().map(node => node.textContent).join('\n'), /old-|deadbeef-123/);
+    assert.deepEqual(p.diagnostics.recentRuntimeErrors().map(item => [item.stage, item.status]), [[action, 403]]);
+    assert.deepEqual(p.calls.map(call => call.body.action), ['list', action]);
+});
+
+// Use the same page-local pipeline for the pending writer and the replacement panel.
+function extract(file, names) {
+    const source = readFileSync(new URL(`../public/${file}.js`, import.meta.url), 'utf8');
+    return parse(source, { sourceType: 'module', ecmaVersion: 'latest' }).body.map(node => node.declaration ?? node)
+        .filter(node => names.includes(node.id?.name)).map(node => source.slice(node.start, node.end)).join('\n');
+}
+const groupWriter = extract('script', ['ChatSaveDeadline', 'startChatLoad', 'watchChatLoads']) + '\n'
+    + extract('scripts/group-chats', ['saveGroupChat', 'writeGroupChat']) + '\n' + extract('scripts/user', ['getCurrentUser']);
+for (const change of ['chat', 'account']) for (const status of [500, 409, 0]) {
+    test(`late group write: ${change} switch isolates ${status || 'network failure'} from replacement panel`, async t => {
+        const p = page(), gate = Promise.withResolvers(), notices = [], session = {};
+        let owner = 'first', writes = 0;
+        const scope = { ...p.diagnostics, runtimeEvents, chatLoadCount: 0, chatLoadFailed: false, isChatLoading: false,
+            groups: [{ id: 'g', chat_id: 'old' }], getGroupSaveSession: () => session, groupChatLoadGeneration: 1, selected_group: 'g',
+            chat: [], chat_metadata: {}, getRequestHeaders: () => ({}), compressRequest: async value => value, t: String.raw,
+            currentUser: { handle: 'first' }, accountsEnabled: false, $: () => ({ toggle() {} }),
+            fetch(url) {
+                if (url === '/api/users/me') return Response.json({ handle: owner });
+                assert.equal(url, '/api/chats/group/save');
+                writes++;
+                return gate.promise;
+            },
+            toastr: { warning: text => notices.push(text), error: text => notices.push(text) } };
+        const api = Function(...Object.keys(scope), `'use strict';\n${groupWriter}\nreturn { saveGroupChat, startChatLoad, getCurrentUser };`)(...Object.values(scope));
+        const headers = () => ({ account: owner });
+        const server = pageBus.expose('st.server', 1, { tasks: ({ page }, context) => p.diagnostics.fetchTaskList(page, headers(), context) });
+        t.after(server.dispose);
+        t.after(p.initTaskPanel(headers, pageBus.api, { scope: () => owner }));
+        p.entry.click();
+        await tick();
+        p.calls[0].answer(list('old'));
+        const saving = api.saveGroupChat('g', true);
+        await tick();
+        assert.ok(session.pending && writes === 1);
+        owner = 'second';
+        if (change === 'chat') api.startChatLoad();
+        else await api.getCurrentUser();
+        assert.equal(p.document.getElementById('task_panel'), undefined);
+        p.entry.click();
+        await tick();
+        p.calls[1].answer(list('fresh'));
+        await tick();
+        if (status) gate.resolve(new TaskResponse('', { status, headers: { 'X-ST-Request-Id': 'deadbeef-123' } }));
+        else gate.reject(new TypeError('private'));
+        assert.equal(await saving, false);
+        await tick();
+        assert.deepEqual([writes, session.pending, session.saveUnknown], [1, undefined, status !== 409]);
+        assert.deepEqual(notices, []);
+        assert.deepEqual(p.diagnostics.recentRuntimeErrors(), []);
+        p.document.body.querySelectorAll('details').forEach(node => node.dispatchEvent(new Event('toggle')));
+        assert.ok(p.find('A / fresh'));
+        assert.doesNotMatch(p.document.body.all().map(node => node.textContent).join('\n'), /old|deadbeef|save_result_unknown|聊天保存|#E\d/);
+    });
+}

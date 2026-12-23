@@ -240,7 +240,7 @@ import { initLocales, t } from './scripts/i18n.js';
 import { initTaskPanel } from './scripts/task-panel.js';
 import { pageBus, runtimeEvents } from './scripts/util/runtime-bus.js';
 import { installGenerationGuard } from './scripts/util/generation-guard.js';
-import { reportRuntimeError } from './scripts/runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError, runtimeErrorFor, saveFailureOutcome, invalidateRuntimeScope } from './scripts/runtime-errors.js';
 import { beginBackground, backgroundPending, cancelBackground, captureBackgroundTurn, finishBackground, initBackgroundGeneration, interruptedBackground } from './scripts/background-generation.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
@@ -261,7 +261,7 @@ import { initTextGenModels } from './scripts/textgen-models.js';
 import { appendFileContent, attachFiles, clearPendingFileAttachments, getPendingFileAttachments, hasPendingFileAttachment, populateFileAttachment, decodeStyleTags, encodeStyleTags, isExternalMediaAllowed, preserveNeutralChat, restoreNeutralChat, formatCreatorNotes, initChatUtilities, addDOMPurifyHooks } from './scripts/chats.js';
 import { getPresetManager, initPresetManager } from './scripts/preset-manager.js';
 import { evaluateMacros, getLastMessageId, initMacros } from './scripts/macros.js';
-import { currentUser, setUserControls } from './scripts/user.js';
+import { accountsEnabled, currentUser, setUserControls } from './scripts/user.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
 import { renderTemplate, renderTemplateAsync } from './scripts/templates.js';
 import { initScrapers } from './scripts/scrapers.js';
@@ -723,9 +723,10 @@ $.ajaxPrefilter((options, originalOptions, xhr) => {
  * @returns {Promise<boolean>} True if the server is reachable, false otherwise.
  */
 export async function pingServer(checkGeneration = false, writing = false, handled = undefined) {
+    const ownsScope = captureRuntimeScope();
     function warn(reason, text) {
         try { if (handled?.(reason, true)) return; } catch { /* Retain the original guard notice. */ }
-        generationNotice(text);
+        if (ownsScope()) generationNotice(text);
     }
     try {
         const result = await fetch('api/ping', {
@@ -775,6 +776,7 @@ function unknownGeneration() {
 }
 
 export async function fetchGeneration(url, options) {
+    const ownsScope = captureRuntimeScope();
     // Wait for this page's save both here and after the guard's asynchronous ping.
     // The synchronous owner check below still runs immediately before dispatch.
     const session = options.assertTarget && ChatSaveDeadline.current();
@@ -785,21 +787,21 @@ export async function fetchGeneration(url, options) {
         const beforeGeneration = async () => {
             while (session === ChatSaveDeadline.current() && session.pending) {
                 const remaining = until - performance.now();
-                if (remaining <= 0) throw ChatSaveDeadline.refusal('save_wait_timeout');
+                if (remaining <= 0) throw ChatSaveDeadline.refusal('save_wait_timeout', ownsScope);
                 let timer;
                 try {
                     await Promise.race([session.pending, new Promise((_, reject) => {
-                        timer = setTimeout(() => reject(ChatSaveDeadline.refusal('save_wait_timeout')), remaining);
+                        timer = setTimeout(() => reject(ChatSaveDeadline.refusal('save_wait_timeout', ownsScope)), remaining);
                     })]);
                 } finally {
                     clearTimeout(timer);
                 }
             }
-            if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
+            if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown', ownsScope);
         };
         options = { ...options, beforeGeneration };
         if (session.loading) throw GenerationRefusal.create('未发送生成请求：群聊尚未加载成功。请保留草稿并重新打开聊天核对。');
-        if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
+        if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown', ownsScope);
         if (session.pending) await beforeGeneration();
     }
     options.assertTarget?.(options.headers);
@@ -808,7 +810,7 @@ export async function fetchGeneration(url, options) {
     const turn = options.assertTarget && JSON.parse(decodeURIComponent(options.headers['X-ST-Generation'])).mode !== 'aux' && chat.at(-1);
     try {
         const response = await fetch(url, { ...options, redirect: 'error' });
-        if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('provider', { status: response.status });
+        if (ownsScope() && typeof runtimeEvents !== 'undefined') runtimeEvents.emit('provider', { status: response.status });
         // Legacy adapters may wrap upstream failures in HTTP 200 or 400.
         // A maintenance refusal before dispatch carries no result marker.
         if (turn && (response.status === 502 || response.headers.get('X-ST-Generation-Result') === 'unknown')) {
@@ -816,7 +818,7 @@ export async function fetchGeneration(url, options) {
             if (response.status < 500 || response.status === 503) {
                 let handled = false;
                 try { handled = (!response.ok || options.handlesUnknownResult) && options.onGuardFailure?.('unknown') === true; } catch { /* Keep the guard notice. */ }
-                if (!handled) unknownGeneration();
+                if (ownsScope() && !handled) unknownGeneration();
             }
         }
         return response;
@@ -942,7 +944,10 @@ async function firstLoadInit() {
     await initLoaderHandle.hide();
     await fixViewport();
     initBackgroundGeneration();
-    initTaskPanel(getRequestHeaders, pageBus.api);
+    initTaskPanel(getRequestHeaders, pageBus.api, {
+        scope: () => accountsEnabled && !currentUser?.handle ? undefined : JSON.stringify([currentUser?.handle, token, chatLoadGeneration, chatLoadCount, selected_group, !selected_group && characters[this_chid]?.avatar, getCurrentChatId()]),
+    });
+    eventSource.on(event_types.CHAT_CHANGED, () => invalidateRuntimeScope());
     await eventSource.emit(event_types.APP_READY);
 }
 
@@ -1840,6 +1845,7 @@ export async function clearChat({ clearData = false } = {}) {
         isChatLoading = true;
         chatLoadCount++;
     }
+    invalidateRuntimeScope();
     resetChatView();
     await saveItemizedPrompts();
     if (generation === chatLoadGeneration) await loadItemizedPrompts(null);
@@ -4338,10 +4344,12 @@ class StreamingProcessor {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 this.interrupted = true;
-                if (this.chatFailure) generationNotice(this.chatFailure);
-                else {
-                    console.error(err);
-                    unknownGeneration();
+                if (this.ownsScope?.() !== false) {
+                    if (this.chatFailure) generationNotice(this.chatFailure);
+                    else {
+                        console.error(err);
+                        unknownGeneration();
+                    }
                 }
                 await this.onErrorStreaming();
                 this.onInterrupted?.();
@@ -4769,6 +4777,7 @@ function generationFailureFlags(error) {
 }
 
 function captureDispatchChat() {
+    const ownsScope = captureRuntimeScope();
     // Capture BEFORE async prompt hooks, not when the adapter finally calls fetch.
     // Only this load's acknowledged metadata saves may advance the pinned version.
     const session = loadedChat;
@@ -4815,8 +4824,8 @@ function captureDispatchChat() {
         const next = getChatVersion();
         if (!version || !next || session !== loadedChat) reject('聊天版本不可用');
         // A late ACK may unblock a future turn, never resurrect this one.
-        if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
-        if (session.saveFailure !== saveFailure) throw ChatSaveDeadline.refusal(session.saveFailure.code);
+        if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown', ownsScope);
+        if (session.saveFailure !== saveFailure) throw ChatSaveDeadline.refusal(session.saveFailure.code, ownsScope);
         if (headers && session.pending) reject('仍有保存尚未完成');
         if (hasChatSaveConflict()) reject('保存冲突或回执尚未确认');
         if (integrity !== chat_metadata.integrity || last !== chat.at(-1)) reject('当前消息或聊天标识已改变');
@@ -4956,6 +4965,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         unblockGeneration(type);
         return;
     }
+    const ownsScope = captureRuntimeScope();
     const ownsInput = captureGenerationTarget();
     console.log('Generate entered');
     setGenerationProgress(0);
@@ -5004,7 +5014,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         // Ping server to make sure it is still alive
         const pingResult = await pingServer(true);
         if (!ownsInput()) {
-            generationNotice('聊天已切换，未请求模型。请核对原聊天和草稿。');
+            if (ownsScope()) generationNotice('聊天已切换，未请求模型。请核对原聊天和草稿。');
             unblockGeneration(type);
             throw new GenerationTargetError();
         }
@@ -5111,32 +5121,35 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         'quiet',
         'continue',
     ];
+    let draftFailure;
+    const onDraftFailure = text => { draftFailure = text; };
     try {
         if (!dryRun && !ownsInput()) throw new UserMessageSaveError();
         if ((textareaText != '' || (hasPendingFileAttachment() && !noAttachTypes.includes(type))) && !automatic_trigger && type !== 'quiet' && !dryRun && !depth) {
             if (messageBias && !removeMacros(textareaText)) {
                 sendSystemMessage(system_message_types.GENERIC, ' ', { bias: messageBias });
-                await saveUserMessage(chat.at(-1));
+                await saveUserMessage(chat.at(-1), onDraftFailure);
             } else {
-                await sendMessageAsUser(textareaText, messageBias);
+                await sendMessageAsUser(textareaText, messageBias, null, false, undefined, undefined, { onDraftFailure });
             }
         } else if (textareaText == '' && !automatic_trigger && !dryRun && [undefined, 'normal'].includes(type) && main_api == 'openai' && oai_settings.send_if_empty.trim().length > 0 && !depth) {
-            await sendMessageAsUser(oai_settings.send_if_empty.trim(), messageBias);
+            await sendMessageAsUser(oai_settings.send_if_empty.trim(), messageBias, null, false, undefined, undefined, { onDraftFailure });
         }
         // MESSAGE_SENT and USER_MESSAGE_RENDERED can both switch the chat.
         if (!dryRun && !ownsInput()) throw new UserMessageSaveError();
     } catch (error) {
         const box = document.getElementById('send_textarea');
-        if (textareaText && ownsInput() && box && !box.value) {
+        if (textareaText && ownsScope() && ownsInput() && box && !box.value) {
             box.value = textareaText;
             box.dispatchEvent(new Event('input', { bubbles: true }));
         }
         const reason = error.cause?.code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入' : error.cause?.code === 'save_result_unknown' ? '消息已提交，保存结果未知' : '消息保存失败或回执未知';
-        if (!(error instanceof UserMessageSaveError && error.saveNotified)) {
+        if (ownsScope() && !(error instanceof UserMessageSaveError && error.saveNotified)) {
             // The group wrapper must not repeat a draft notice even if the toast fails.
             if (error instanceof UserMessageSaveError) error.saveNotified = true;
-            generationNotice(ownsInput() ? `${reason}，未请求模型。请保留草稿，重新打开聊天核对，勿重复发送。`
-                : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。', textareaText);
+            const detail = draftFailure ?? ChatSaveDeadline.groupFailure(error.cause);
+            const warning = detail ? `${detail} 未请求模型，请重新打开聊天核对。` : `${reason}，未请求模型。请保留草稿，重新打开聊天核对，勿重复发送。`;
+            generationNotice(ownsInput() ? warning : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。', textareaText);
         }
         unblockGeneration(type);
         showSwipeButtons();
@@ -5182,9 +5195,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     }
     function assertDispatch(headers) {
         assertTarget();
-        if (groupSave?.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
-        if (groupSave?.saveFailure !== groupFailure) throw ChatSaveDeadline.refusal(groupSave.saveFailure.code);
-        if (groupSave?.pending) throw ChatSaveDeadline.refusal('save_wait_timeout');
+        if (groupSave?.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown', ownsScope);
+        if (groupSave?.saveFailure !== groupFailure) throw ChatSaveDeadline.refusal(groupSave.saveFailure.code, ownsScope);
+        if (groupSave?.pending) throw ChatSaveDeadline.refusal('save_wait_timeout', ownsScope);
         if (single && hasUnconfirmedGeneration()) throw GenerationRefusal.create('未发送生成请求：上一轮回执未知，请重新打开聊天核对，勿重复发送。');
         if (single) checkChat(headers);
     }
@@ -6148,6 +6161,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             }
 
             ownerProcessor = processor;
+            processor.ownsScope = ownsScope;
             background = beginBackground(type, depth, jsonSchema, processor.abortController.signal, backgroundTurn);
             processor.ownsPrompt = () => ownsInput() && (!background || background.ownsPrompt());
             if (background) {
@@ -6254,12 +6268,12 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             // Leave a paid job with its original server-side owner. Never
             // re-submit it, or detach a different generation from the new chat.
             if (background) {
-                if (receivedResponse) void background.detach().catch(unknownGeneration);
+                if (receivedResponse) void background.detach().catch(() => ownsScope() && unknownGeneration());
                 finishBackground(background.id);
             }
             const notice = receivedResponse ? '聊天已切换，已停止本页写回。请核对原聊天、草稿和用量，勿重复发送。'
                 : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。';
-            generationNotice(notice, textareaText);
+            if (ownsScope()) generationNotice(notice, textareaText);
             if (ownerProcessor && streamingProcessor === ownerProcessor) {
                 ownerProcessor.onStopStreaming();
                 streamingProcessor = null;
@@ -6452,6 +6466,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     }
 
     function notifyFailure(reason) {
+        if (!ownsScope()) return;
         const refused = guardReason === 'maintenance' || guardReason === 'protocol';
         const item = reportRuntimeError({
             component: 'generation', stage: modelResponse ? 'response' : guardReason && !preflightFailed ? 'dispatch' : 'check',
@@ -6478,11 +6493,11 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         const refusal = GenerationRefusal.notices.get(exception);
         if (refusal) {
             if (background && refusal.save) finishBackground(background.id);
-            generationNotice(refusal.message, textareaText);
-        } else if (!generationController.signal.aborted && !ownerProcessor?.abortController.signal.aborted && (chatFailure || modelResponse || guardReason || textareaText)) {
+            if (ownsScope()) generationNotice(refusal.message, textareaText);
+        } else if (ownsScope() && !generationController.signal.aborted && !ownerProcessor?.abortController.signal.aborted && (chatFailure || modelResponse || guardReason || textareaText)) {
             if (chatFailure) generationNotice(chatFailure, textareaText);
             else notifyFailure(responseReason ?? guardReason ?? 'failed');
-        } else if (textareaText) {
+        } else if (ownsScope() && textareaText) {
             generationNotice('生成已停止，请核对已保存的消息和用量。', textareaText);
         }
         if (background && flags.network) interruptedBackground(background.id);
@@ -6787,6 +6802,7 @@ class GenerationSaveError extends Error {
 // A failed ACK may still mean the write committed. Preserve the original row
 // for recovery, but do not retry it or let automation advance this load.
 export async function saveGenerationResult(message) {
+    const ownsScope = captureRuntimeScope();
     let cause, detail, downloadable = false;
     const onSaveNotice = (text, options) => {
         // Keep the JSONL recovery action when available. Otherwise include
@@ -6803,7 +6819,8 @@ export async function saveGenerationResult(message) {
     if (message) unconfirmedMessages.add(message);
     const failure = new GenerationSaveError('Generation save was not confirmed', { cause });
     failure.saveNotified = true;
-    if (downloadable) throw failure;
+    if (downloadable || !ownsScope()) throw failure;
+    detail ??= ChatSaveDeadline.groupFailure(cause);
     const label = message?.extra?.tool_invocations ? '工具结果' : '回复';
     const reason = cause?.code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入' : cause?.code === 'save_result_unknown' ? '保存结果未知' : '保存未确认';
     try {
@@ -6823,9 +6840,17 @@ class UserMessageSaveError extends Error {
     }
 }
 
-async function saveUserMessage(message) {
+async function saveUserMessage(message, onDraftFailure = undefined) {
+    const ownsScope = captureRuntimeScope();
     let cause, notified = false;
-    const onSaveNotice = () => { notified = true; };
+    const onSaveNotice = (text, options) => {
+        // Keep a JSONL action in place. Only Generate can offer the original input instead.
+        if (!options?.onclick && onDraftFailure) {
+            onDraftFailure(text);
+            return true;
+        }
+        notified = true;
+    };
     try {
         if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true, onSaveNotice }) !== false && chat.includes(message)) return;
     } catch (error) {
@@ -6833,7 +6858,7 @@ async function saveUserMessage(message) {
     }
     unconfirmedMessages.add(message);
     const failure = new UserMessageSaveError(cause);
-    failure.saveNotified = notified;
+    failure.saveNotified = notified || !ownsScope();
     throw failure;
 }
 
@@ -6845,9 +6870,10 @@ async function saveUserMessage(message) {
  * @param {boolean} [compact] Send as a compact display message.
  * @param {string} [name] Name of the user sending the message. Defaults to name1.
  * @param {string} [avatar] Avatar of the user sending the message. Defaults to user_avatar.
+ * @param {{onDraftFailure?: (text: string) => void}} [options] Draft recovery owner for this send.
  * @returns {Promise<any>} A promise that resolves to the message when it is inserted.
  */
-export async function sendMessageAsUser(messageText, messageBias, insertAt = null, compact = false, name = name1, avatar = user_avatar) {
+export async function sendMessageAsUser(messageText, messageBias, insertAt = null, compact = false, name = name1, avatar = user_avatar, { onDraftFailure } = {}) {
     if (chat.some(row => unconfirmedMessages.has(row))) throw new UserMessageSaveError();
     const origin = chatLoadGeneration;
     const file = getCurrentChatId();
@@ -6890,14 +6916,14 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
 
     if (typeof insertAt === 'number' && insertAt >= 0 && insertAt <= chat.length) {
         chat.splice(insertAt, 0, message);
-        await saveUserMessage(message);
+        await saveUserMessage(message, onDraftFailure);
         await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
         checkChat();
         await reloadCurrentChat();
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);
     } else {
         chat.push(message);
-        await saveUserMessage(message);
+        await saveUserMessage(message, onDraftFailure);
         const chat_id = (chat.length - 1);
         await eventSource.emit(event_types.MESSAGE_SENT, chat_id);
         checkChat();
@@ -8434,12 +8460,22 @@ export class ChatSaveDeadline {
     onGuardFailure = (reason, preflight) => {
         if (!preflight) return false;
         this.started = false;
-        this.blocked = reportRuntimeError({ component: 'save', stage: 'check', reason, outcome: 'not_sent' })?.text ?? '无法确认服务器状态，已暂停发送。';
+        this.blocked = this.report({ component: 'save', stage: 'check', reason, outcome: 'not_sent' })?.text ?? '无法确认服务器状态，已暂停发送。';
         return true;
     };
 
+    // The writer still owns its receipt and lock after a chat/account switch,
+    // but the old request no longer owns any page diagnostics or notifications.
+    ownsScope() {
+        return this.scope() && this.session?.owns?.() !== false;
+    }
+
+    report(input) {
+        if (this.ownsScope()) return reportRuntimeError(input);
+    }
+
     notify(level, text, title = undefined, options = undefined) {
-        if (this.notified) return;
+        if (this.notified || !this.ownsScope()) return;
         this.notified = true;
         try {
             if (this.onSaveNotice?.(text, options) === true) return;
@@ -8451,18 +8487,36 @@ export class ChatSaveDeadline {
     // or backup). Only known pre-write rejections end our uncertainty. An
     // error payload, even one that looks like a conflict, isn't a receipt.
     rejected(status) {
-        if (![400, 401, 403, 409, 413].includes(status)) return this.fail('save_result_unknown');
+        if (saveFailureOutcome(status) !== 'rejected') return this.fail('save_result_unknown');
         this.started = false;
         if (this.session) this.session.saveUnknown = false;
         return true;
     }
 
-    static refusal(code) {
-        const reason = code === 'save_wait_timeout' ? '等待保存超时' : '保存结果未知';
-        return GenerationRefusal.create(`未发送生成请求：${reason}。请保留草稿并核对聊天，勿重复发送。`, code);
+    // The outer user-message owner still owns its draft download. Never
+    // take the notice from fields on an arbitrary exception.
+    static groupFailure(error) {
+        const item = runtimeErrorFor(error);
+        if (item?.component === 'save' && ['not_sent', 'unconfirmed'].includes(item.outcome)) return item.text;
+    }
+
+    unconfirmedGroupSave(reason, response = undefined) {
+        this.fail('save_result_unknown');
+        this.report({ component: 'save', stage: 'save', reason, outcome: 'unconfirmed', response, error: this.notified ? undefined : this.failure });
+        return false;
+    }
+
+    static refusal(code, ownsScope = captureRuntimeScope()) {
+        const reason = code === 'save_wait_timeout' ? 'save_wait' : 'save_unknown';
+        const label = reason === 'save_wait' ? '等待保存超时' : '保存结果未知';
+        const error = GenerationRefusal.create(`未发送生成请求：${label}。请保留草稿并核对聊天，勿重复发送。`, code);
+        const item = ownsScope() && reportRuntimeError({ component: 'generation', stage: 'check', reason, outcome: 'not_sent', error });
+        if (item) GenerationRefusal.notices.get(error).message = item.text;
+        return error;
     }
 
     constructor(session) {
+        this.scope = captureRuntimeScope();
         this.session = session;
         this.previousFailure = session?.saveFailure;
     }
@@ -8472,7 +8526,7 @@ export class ChatSaveDeadline {
             this.failure = Object.assign(new Error(code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入。' : '已提交聊天保存，结果未知。'), { code });
             if (this.session) {
                 this.session.saveFailure = { code };
-                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code });
+                if (this.ownsScope() && typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code });
                 if (code === 'save_result_unknown') this.session.saveUnknown = true;
             }
         }
@@ -8482,18 +8536,29 @@ export class ChatSaveDeadline {
     async observe(write, throwOnFailure) {
         let timer;
         this.timeout = new Promise(resolve => {
-            timer = setTimeout(() => resolve(this.fail(this.started ? 'save_result_unknown' : 'save_wait_timeout')), 30000);
+            timer = setTimeout(() => {
+                this.fail(this.started ? 'save_result_unknown' : 'save_wait_timeout');
+                this.report({ component: 'save', stage: this.started ? 'save' : 'check', reason: 'timeout',
+                    outcome: this.started ? 'unconfirmed' : 'not_sent', error: this.failure });
+                resolve(false);
+            }, 30000);
         });
         try {
             const result = await Promise.race([write(), this.timeout]);
             if (!this.failure) return result;
+            // A blocked observer has not started another write. The earlier
+            // writer still owns its ACK, including any late rejection.
+            if (!this.started && !runtimeErrorFor(this.failure)) {
+                const reason = this.failure.code === 'save_wait_timeout' ? 'timeout' : 'save_unknown';
+                this.report({ component: 'save', stage: 'check', reason, outcome: 'not_sent', error: this.failure });
+            }
             if (throwOnFailure) {
                 // The caller now owns recovery (draft or result download).
                 // A late writer still updates the lock and diagnostic, not the toast.
                 this.notified = true;
                 throw this.failure;
             }
-            this.notify('warning', this.failure.message + ' 请保留本地编辑，重新打开聊天核对，勿重复提交。', undefined,
+            this.notify('warning', ChatSaveDeadline.groupFailure(this.failure) ?? this.failure.message + ' 请保留本地编辑，重新打开聊天核对，勿重复提交。', undefined,
                 { preventDuplicates: true, timeOut: 0, extendedTimeOut: 0, closeButton: true });
             return false;
         } finally {
@@ -8593,7 +8658,7 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
     const version = chatName ? 'new' : session.version;
     let result, failure;
     const report = (reason, outcome) => {
-        failure ??= reportRuntimeError({ component: 'save', stage: 'save', reason, outcome, response: result });
+        failure ??= deadline.report({ component: 'save', stage: 'save', reason, outcome, response: result, error: deadline.notified ? undefined : deadline.failure });
         return failure?.text ?? '聊天保存未确认';
     };
     const warnLocal = (uncertain = false) => {
@@ -8612,7 +8677,7 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
             : previous ?? `${deadline.blocked ?? report('conflict', 'rejected')}。点击此提示下载本地 JSONL 副本，再重新打开聊天核对或导入副本。`;
         if (!chatName && !uncertain) session.blockedSave = text;
         const notice = deadline.notify('warning', text, undefined,
-            { onclick, escapeHtml: true, timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: true });
+            { onclick, escapeHtml: true, timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: false });
         if (uncertain) session.saveNotice = notice;
         return false;
     };
@@ -8668,7 +8733,7 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
             if (!chatName) {
                 session.saveUnknown = false;
                 session.version = data.version;
-                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code: 'confirmed' });
+                if (deadline.ownsScope() && typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code: 'confirmed' });
                 session.baseline = baseline;
                 session.savedMetadata = savedMetadata;
                 session.progressBaseline = progressBaseline;
@@ -9074,6 +9139,7 @@ export async function getChat() {
  */
 export function startChatLoad() {
     chatLoadCount++;
+    invalidateRuntimeScope();
     return watchChatLoads();
 }
 

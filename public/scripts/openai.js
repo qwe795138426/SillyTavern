@@ -34,7 +34,7 @@ import {
     system_message_types,
     this_chid,
 } from '../script.js';
-import { reportRuntimeError } from './runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError, suppressChatCompletionNotice } from './runtime-errors.js';
 import { getGroupNames, selected_group } from './group-chats.js';
 
 import {
@@ -3160,6 +3160,7 @@ export async function createGenerationParameters(settings, model, type, messages
  * @throws {Error}
  */
 async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, background = {}, assertTarget, onChatFailure } = {}) {
+    const ownsScope = captureRuntimeScope();
     // Provide default abort signal
     if (!signal) {
         signal = new AbortController().signal;
@@ -3180,6 +3181,10 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ba
     function failure(reason, cause = undefined) {
         if (signal.aborted) return signal.reason;
         const error = cause ?? new Error();
+        if (!ownsScope()) {
+            suppressChatCompletionNotice(error);
+            return error;
+        }
         const refused = reason === 'maintenance' || reason === 'protocol';
         const item = reportRuntimeError({
             component: 'generation', stage: preflight ? 'check' : response ? 'response' : 'dispatch',
@@ -6357,13 +6362,16 @@ async function testApiConnection() {
         return;
     }
 
+    const ownsScope = captureRuntimeScope();
     let failure;
     try {
         const reply = await sendOpenAIRequest('quiet', [{ 'role': 'user', 'content': 'Hi' }], new AbortController().signal, { onChatFailure: text => { failure = text; } });
+        if (!ownsScope()) return;
         console.log(reply);
         toastr.success(t`API connection successful!`);
     } catch (err) {
-        toastr.error(failure ?? t`Could not get a reply from API. Check your connection settings / API key and try again.`);
+        if (!ownsScope()) return;
+        try { toastr.error(failure ?? t`Could not get a reply from API. Check your connection settings / API key and try again.`); } catch { /* A detached notification is not a request failure. */ }
     }
 }
 

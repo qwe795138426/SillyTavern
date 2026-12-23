@@ -1,6 +1,7 @@
 // One monotonic clock per page. Subscribers own their requests and choose
 // their next deadline after completion; never share status and list results.
 const subscribers = new Set();
+const clocks = new WeakSet();
 let listeners, wakeTimer, deadline;
 let suspended = false;
 let visible;
@@ -60,13 +61,14 @@ export function subscribeBackgroundPolling({ pause, resume, pageHide = undefined
     if (!subscribers.size) listen();
     const item = { at: Infinity, run: resume, pause, resume, pageHide, pageShow };
     subscribers.add(item);
-    return {
+    const clock = Object.freeze({
         get active() { return subscribers.has(item) && visible && !document.hidden; },
         schedule(run, delay) {
             if (!this.active) return;
             item.run = run;
             item.at = performance.now() + delay;
             arm();
+            return true;
         },
         cancel() {
             item.at = Infinity;
@@ -79,5 +81,18 @@ export function subscribeBackgroundPolling({ pause, resume, pageHide = undefined
             arm();
             pause();
         },
-    };
+    });
+    clocks.add(clock);
+    return clock;
+}
+
+/**
+ * Only a live subscription can acknowledge a retry deadline.
+ * @param {object} clock Panel polling subscription
+ * @param {() => void} run List refresh
+ * @param {number} delay Milliseconds until the next read
+ * @returns {boolean} Whether the shared clock accepted the deadline
+ */
+export function scheduleBackgroundPoll(clock, run, delay) {
+    return clocks.has(clock) && typeof run === 'function' && clock.schedule(run, delay) === true;
 }

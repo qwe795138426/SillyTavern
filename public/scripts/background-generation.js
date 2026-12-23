@@ -1,4 +1,4 @@
-import { reportRuntimeError, runtimeErrors } from './runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError, reportTaskFailure, runtimeErrorFor, runtimeErrors } from './runtime-errors.js';
 import { subscribeBackgroundPolling } from './util/background-polling.js';
 import { effectInput } from './util/background-effect-input.js';
 import { sha256 } from '../lib.js';
@@ -43,7 +43,7 @@ export function installBackgroundScheduling({ scheduler, getAccount, subscribe, 
 const effects = new Map();
 let ordinaryTriggers = new WeakMap();
 const processing = new WeakSet();
-const warned = new WeakSet();
+const warned = new WeakMap();
 let effectTimer;
 let pageSuspended = false;
 const replyCacheLimit = 1024 * 1024; // UTF-16 code units, at most one entry
@@ -198,6 +198,10 @@ function scheduleEffects(delay = 1000) {
 }
 
 export async function processBackgroundEffects(timerOwner = undefined) {
+    const ownsScope = captureRuntimeScope();
+    const notify = (text, options = undefined) => {
+        if (ownsScope()) warnEffect(text, options);
+    };
     const dest = target();
     const last = chat.at(-1);
     const ordinary = !last?.extra?.background_id;
@@ -228,9 +232,13 @@ export async function processBackgroundEffects(timerOwner = undefined) {
     // Registration keys are extension input. Never echo them in diagnostics or HTML toasts.
     const label = op => op === 'anima.status' ? 'Anima 自动状态' : op === 'anima.summary' ? 'Anima 总结' : '后台插件';
     const warn = (op, detail) => {
-        if (warned.has(last)) return;
-        warned.add(last);
-        warnEffect(`${label(op)} · ${detail}`, { timeOut: 0, closeButton: true });
+        if (!ownsScope()) return;
+        // A second operation or a new diagnostic on this reply needs its own notice.
+        const notices = warned.get(last) ?? new Map();
+        if (notices.get(op) === detail) return;
+        notices.set(op, detail);
+        warned.set(last, notices);
+        notify(`${label(op)} · ${detail}`, { timeOut: 0, closeButton: true });
     };
     let revisit;
     processing.add(last);
@@ -244,12 +252,14 @@ export async function processBackgroundEffects(timerOwner = undefined) {
             let detail, syncingWorldbook = false;
             const changedReply = new Error('Changed reply');
             const failure = (stage, reason, outcome, response = undefined, error = undefined) => {
+                if (!ownsScope()) return;
                 detail ??= reportRuntimeError({ component: 'background', stage, reason, outcome, response, error })?.text;
                 return detail ?? '结果未确认，请核对回执与用量，勿重复提交。';
             };
             const diagnose = input => {
                 if (closed || !['anima.status', 'anima.summary'].includes(op)) return false;
                 try {
+                    if (!ownsScope()) return true;
                     // Bind to this invocation, not a global last error or a plugin-provided ID.
                     detail ??= runtimeErrors.report({ stage: op === 'anima.status' ? 'status' : 'summary',
                         reason: syncingWorldbook && input.reason === 'storage' ? 'worldbook' : input.reason, response: input.response, outcome: startRequested ? 'unknown' : 'not_sent' });
@@ -284,7 +294,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 }
                 // A rejected renewal is definitive even if a save began during the RPC.
                 if (action === 'renew' && data.state !== 'running') stopRenewal();
-                if (typeof runtimeEvents !== 'undefined' && action !== 'renew' && !(trace && action === 'progress' && progressData.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
+                if (ownsScope() && typeof runtimeEvents !== 'undefined' && action !== 'renew' && !(trace && action === 'progress' && progressData.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
                 if (!valid() || (data.state === 'stale' && action !== 'claim')) {
                     if (required) failure(stage, 'conflict', startRequested ? 'unknown' : 'not_sent', result);
                     throw changedReply;
@@ -361,7 +371,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                         queued.ops.set(op, handler.key);
                         revisit = 1000 * 2 ** queued.claimRetries++;
                     } else {
-                        warnEffect(`本页未启动 ${label(op)}。${failure('claim', 'conflict', 'rejected')}。请保留本地编辑。`);
+                        notify(`本页未启动 ${label(op)}。${failure('claim', 'conflict', 'rejected')}。请保留本地编辑。`);
                         if (ordinary) queued.ops.clear();
                     }
                     return;
@@ -372,13 +382,13 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                     revisit = Math.max(1500, claim.retryAfter + 250);
                     return;
                 }
-                if (claim.state === 'unknown' && !warned.has(last)) warn(op, failure('claim', 'unknown', 'unknown'));
+                if (claim.state === 'unknown' && !warned.get(last)?.has(op)) warn(op, failure('claim', 'unknown', 'unknown'));
                 // A background reply may legitimately exclude this operation from its allowlist.
-                if (ordinary && claim.state === 'unavailable') warnEffect(failure('claim', 'denied', 'rejected'));
+                if (ordinary && claim.state === 'unavailable') notify(failure('claim', 'denied', 'rejected'));
                 if (claim.state !== 'reserved') continue;
                 if (!current()) return;
                 if (typeof claim.token !== 'string' || !claim.token) {
-                    warnEffect(failure('claim', 'format', 'not_sent'));
+                    notify(failure('claim', 'format', 'not_sent'));
                     return;
                 }
                 token = claim.token;
@@ -388,7 +398,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                             if (!started || !current()) return;
                             syncingWorldbook = stage === 'worldbook';
                             // Expose only known stage names, never plugin-supplied text or data.
-                            if (typeof runtimeEvents !== 'undefined' && ['first', 'received', 'parsed', 'invalid', 'network', 'timeout', 'http', 'empty', 'format', 'cancelled', 'save', 'written', 'worldbook', 'unchanged'].includes(stage)) {
+                            if (ownsScope() && typeof runtimeEvents !== 'undefined' && ['first', 'received', 'parsed', 'invalid', 'network', 'timeout', 'http', 'empty', 'format', 'cancelled', 'save', 'written', 'worldbook', 'unchanged'].includes(stage)) {
                                 runtimeEvents.emit('effect', { op: label(op), action: 'progress', state: stage });
                             }
                             // Telemetry is not a grant. A lost progress ACK must not cause a retry or suppress a valid result.
@@ -423,11 +433,13 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 // it was running. Only a confirmed commit consumes that trigger.
                 if (ordinary && action === 'done' && outcome.state === 'done') queued.ops.delete(op);
                 if (outcome.state === 'unknown' || (startRequested && outcome.state !== 'done')) warn(op, failure(started ? 'commit' : 'start', 'unknown', 'unknown'));
-                else if (detail) warnEffect(detail);
-                if (action === 'release' && !detail) toastr.info(`${label(op)} 暂未执行，请在插件空闲后重试。`);
+                else if (detail) notify(detail);
+                if (ownsScope() && action === 'release' && !detail) {
+                    try { toastr.info(`${label(op)} 暂未执行，请在插件空闲后重试。`); } catch { /* Already settled. */ }
+                }
             } catch (error) {
                 closed = true;
-                if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('effect', { op: label(op), action: 'interrupted', state: startRequested ? 'unknown' : 'not_started' });
+                if (ownsScope() && typeof runtimeEvents !== 'undefined') runtimeEvents.emit('effect', { op: label(op), action: 'interrupted', state: startRequested ? 'unknown' : 'not_started' });
                 console.warn('Background operation stopped');
                 // A configuration callback may itself have caused the failure.
                 // Never let a second exception leak its details or skip settlement.
@@ -441,7 +453,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 const notice = failure(startRequested ? 'dispatch' : 'check', 'failed', startRequested ? 'unknown' : 'not_sent', undefined, error);
                 if (token && valid()) await rpc(startRequested ? 'unknown' : 'release').catch(() => {});
                 if (startRequested) warn(op, notice);
-                else if (valid()) warnEffect(`本页未启动 ${label(op)}。${notice}`);
+                else if (valid()) notify(`本页未启动 ${label(op)}。${notice}`);
                 if (error === changedReply) return;
             } finally {
                 closed = true;
@@ -460,8 +472,10 @@ export async function processBackgroundEffects(timerOwner = undefined) {
 
 // Explicit local commit only. This path has no model callback, claim, begin or dispatch ticket.
 export async function recoverAnimaStatus(task, { onFailure } = {}) {
+    const ownsScope = captureRuntimeScope();
     let failure;
     const diagnose = (reason, response = undefined, error = undefined) => {
+        if (!ownsScope()) return true;
         failure ??= reportRuntimeError({ component: 'tasks', stage: 'recover', reason, outcome: 'unconfirmed', response, error });
         try { onFailure?.(failure); } catch { /* Keep the original recovery result. */ }
         return !!failure;
@@ -563,16 +577,23 @@ function target() {
 }
 
 async function request(meta, action = 'status', signal = undefined) {
+    const ownsScope = captureRuntimeScope();
     const timeout = AbortSignal.timeout(15000);
-    const response = await fetch(endpoint, {
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        method: 'POST', headers: getRequestHeaders(), cache: 'no-store', keepalive: action !== 'status',
-        body: JSON.stringify({ avatar: meta.avatar, file: meta.file, id: meta.id, action }),
-    });
-    if (!response.ok) throw new Error(`Background generation: ${response.status}`);
-    const data = await response.json();
-    if (action === 'status') data.version = response.headers?.get('X-ST-Chat-Version');
-    return data;
+    let response;
+    try {
+        response = await fetch(endpoint, {
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+            method: 'POST', headers: getRequestHeaders(), cache: 'no-store', keepalive: action !== 'status',
+            body: JSON.stringify({ avatar: meta.avatar, file: meta.file, id: meta.id, action }),
+        });
+        if (!response.ok) throw new Error(`Background generation: ${response.status}`);
+        const data = await response.json();
+        if (action === 'status') data.version = response.headers?.get('X-ST-Chat-Version');
+        return data;
+    } catch (error) {
+        if (ownsScope() && action === 'cancel') reportTaskFailure({ stage: 'cancel', response, error });
+        throw error;
+    }
 }
 
 // Capture before asynchronous prompt processing. Hash the original user
@@ -626,7 +647,8 @@ export function beginBackground(type, depth, jsonSchema, signal, turn = captureB
 
 export function cancelBackground(signal) {
     if (!current || current.signal !== signal) return;
-    void request(current, 'cancel').catch(() => toastr.warning('无法确认后台任务已停止，请检查网络。'));
+    const ownsScope = captureRuntimeScope();
+    void request(current, 'cancel').catch(error => ownsScope() && warnEffect(runtimeErrorFor(error)?.text ?? '无法确认后台任务已停止，请检查网络。'));
     current = undefined;
 }
 
@@ -686,6 +708,7 @@ function watch() {
     let updating = false;
     async function update(action, failure, id) {
         if (updating || !sameChat() || !panel.isConnected || id !== dest.id) return;
+        const ownsScope = captureRuntimeScope();
         updating = true;
         watchClock.cancel();
         // An earlier status read can finish even after abort. It must not
@@ -695,9 +718,9 @@ function watch() {
         try {
             await request(dest, action);
             if (sameChat()) watch();
-        } catch {
+        } catch (error) {
             if (sameChat()) {
-                toastr.warning(failure);
+                if (ownsScope()) warnEffect(action === 'cancel' ? runtimeErrorFor(error)?.text ?? failure : failure);
                 updating = false;
                 if (action === 'cancel') watchClock.schedule(poll, 1500);
             }
@@ -707,6 +730,7 @@ function watch() {
         if (!sameChat() || updating) return;
         const signal = polling.signal;
         const ownsSession = captureChatSession();
+        const ownsScope = captureRuntimeScope();
         const valid = () => !signal.aborted && sameChat() && ownsSession();
         try {
             const query = () => request(dest, 'status', signal);
@@ -725,8 +749,8 @@ function watch() {
             idleJob = idle ? job : undefined;
             if (['none', 'cancelled', 'failed', 'saved', 'interrupted'].includes(job.state)) {
                 panel.remove();
-                if (job.state === 'failed' && dest.id) toastr.warning('后台任务未获得可保存的文本。');
-                if (job.state === 'interrupted' && warnedInterruption !== job.id) {
+                if (ownsScope() && job.state === 'failed' && dest.id) warnEffect('后台任务未获得可保存的文本。');
+                if (ownsScope() && job.state === 'interrupted' && warnedInterruption !== job.id) {
                     warnedInterruption = job.id;
                     const item = reportRuntimeError({ component: 'generation', stage: 'recover', reason: 'unknown', outcome: 'unknown' });
                     warnEffect(`服务重启时后台任务已中断，未自动重发。${item?.text ?? '请核对现有回复及用量。'}`);

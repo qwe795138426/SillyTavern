@@ -75,7 +75,7 @@ function client(remote = [{ chat_metadata: { integrity: 'new' } }, { mes: 'remot
         function getCurrentChatId() { return groups[0].chat_id; }
         if (selected_group) getGroupSaveSession().loading = false; // fixture starts with an installed chat
         function groupSender() {
-            const single = false, groupSave = ChatSaveDeadline.current(), groupFailure = groupSave.saveFailure;
+            const ownsScope = captureRuntimeScope(), single = false, groupSave = ChatSaveDeadline.current(), groupFailure = groupSave.saveFailure;
             function assertTarget() { if (!groupSave.owns()) throw Error('stale target'); }
             ${script.slice(dispatchGuard.start, dispatchGuard.end)}
             const headers = { 'X-ST-Generation': encodeURIComponent(JSON.stringify({ mode: 'group' })) };
@@ -84,9 +84,10 @@ function client(remote = [{ chat_metadata: { integrity: 'new' } }, { mes: 'remot
         async function generateInput(textareaText, unblockGeneration, showSwipeButtons, sendMessageAsUser) {
             const type = 'normal', ownsInput = () => true, dryRun = false, automatic_trigger = false, depth = 0;
             const messageBias = sendMessageAsUser ? '' : 'bias', removeMacros = () => '', sendSystemMessage = () => {}, system_message_types = {};
-            ${script.slice(userSaveBlock.start, userSaveBlock.end)}
+            const ownsScope = captureRuntimeScope();
+            ${script.slice(script.indexOf('let draftFailure;', declarations.find(n => n.id?.name === 'Generate').start), userSaveBlock.end)}
         }
-        return { generateInput, current: () => ChatSaveDeadline.current(), hasUnconfirmedGeneration, groupSender, saveGroupChat, initBackgroundGeneration, cancelBackground, interruptedBackground, saveChat,
+        return { generateInput, ChatSaveDeadline, current: () => ChatSaveDeadline.current(), hasUnconfirmedGeneration, groupSender, saveGroupChat, initBackgroundGeneration, cancelBackground, interruptedBackground, saveChat,
         saveChatConditional, saveUserMessage, saveGenerationResult, captureDispatchChat, fetchGeneration, hasChatSaveConflict, saving: () => isChatSaving,
         capture: captureBackgroundTurn, installBackgroundScheduling, captureChatSession, finishBackground, registerBackgroundEffect, schedulePluginEffects, processBackgroundEffects,
         metadata: () => chat_metadata, updateMetadata: patch => { chat_metadata = { ...chat_metadata, ...patch }; }, begin: beginBackground };`)(...Object.values(scope));
@@ -721,10 +722,10 @@ for (const change of ['context marker', 'world timers', 'other metadata', 'timer
         const decode = value => JSON.parse(decodeURIComponent(value));
         const requests = [];
         const code = ['GenerationRefusal', 'ChatSaveDeadline', 'chatSnapshot', 'captureDispatchChat', 'fetchGeneration'].map(declaration).join('\n');
-        const api = Function('loadedChat', 'chat', 'chat_metadata', 'sha256', 'fetch', code + '\n' +
+        const api = Function('captureRuntimeScope', 'loadedChat', 'chat', 'chat_metadata', 'sha256', 'fetch', code + '\n' +
             'const selected_group = null, getChatVersion = () => loadedChat.version, hasChatSaveConflict = () => loadedChat.conflict;' +
             'return { check: captureDispatchChat(), fetchGeneration, reload: () => { loadedChat = { ...loadedChat }; } };',
-        )(session, c.chat, c.chat_metadata, sha256, async (url, options) => {
+        )(diagnostics.captureRuntimeScope, session, c.chat, c.chat_metadata, sha256, async (url, options) => {
             requests.push(options.headers);
             return new Response();
         });
@@ -887,7 +888,7 @@ function guardedClient(t, { ping = 'open', write = 200, broken = false, group = 
         if (!write) throw Error(poison);
         return Response.json(write === 200 ? { ok: true, version: 'v2' } : { error: 'version_conflict', message: poison }, { status: write });
     } };
-    const scope = { window, location, generationProtocol: 'local', getRequestHeaders: () => ({}),
+    const scope = { captureRuntimeScope: diagnostics.captureRuntimeScope, window, location, generationProtocol: 'local', getRequestHeaders: () => ({}),
         document: { baseURI: location.href, getElementById: () => ({ value: draft }) },
         fetch: (...args) => window.fetch(...args), toastr: { warning: notify('warning'), error: notify('error') },
         download: (...args) => downloads.push(args), selected_group: group ? 'g' : null };
@@ -940,7 +941,9 @@ test('guarded save: historical unknown survives throwing deadline notice; no pin
     c.session.saveUnknown = true;
     assert.equal(await c.saveChat(), false);
     await assert.rejects(c.saveChat({ throwOnFailure: true }), { code: 'save_result_unknown' });
-    assert.deepEqual([c.session.saveUnknown, c.requests, c.records, c.notices.length], [true, [], [], 1]);
+    assert.deepEqual([c.session.saveUnknown, c.requests, c.notices.length], [true, [], 1]);
+    assert.deepEqual(c.records.map(r => [r.reason, r.outcome]), Array(2).fill(['save_unknown', 'not_sent']));
+    assert.ok(c.notices[0].text.includes(c.records[0].text));
 });
 
 test('guarded save: group preflight stops before writing, successful maintenance ping still permits in-flight saves', async t => {
@@ -1014,7 +1017,9 @@ test('guarded save: timeout preserves pending and unknown until the writer exits
     await pending;
     await tick();
     assert.deepEqual([c.session.pending, c.session.saveUnknown, c.saving()], [undefined, true, false]);
-    assert.deepEqual([c.requests, c.notices.length, c.records.map(r => r.outcome)], [['api/ping', '/api/chats/save'], 1, ['unconfirmed']]);
+    assert.deepEqual([c.requests, c.notices.length, c.records.map(r => [r.reason, r.outcome])],
+        [['api/ping', '/api/chats/save'], 1, [['timeout', 'unconfirmed'], ['network', 'unconfirmed']]]);
+    assert.ok(c.notices[0].text.includes(c.records[0].text));
 });
 
 test('guarded save: single success remains quiet and advances the version exactly once', async t => {
@@ -1067,7 +1072,9 @@ for (const group of [false, true]) for (const late of ['network', 'open']) {
         assert.ok(!session.saveUnknown && !session.conflict && !session.pending);
         assert.equal(Boolean(session.blockedSave), !group && late === 'network');
         assert.deepEqual(c.requests, ['api/ping']);
-        assert.deepEqual(c.records.map(r => [r.reason, r.outcome, r.status]), late === 'network' ? [['network', 'not_sent', undefined]] : []);
+        assert.deepEqual(c.records.map(r => [r.reason, r.outcome, r.status]), [['timeout', 'not_sent', undefined],
+            ...(late === 'network' ? [['network', 'not_sent', undefined]] : [])]);
+        assert.ok(c.notices[0].text.includes(c.records[0].text));
         assert.equal(c.notices.length, 1);
         assert.match(c.notices[0].text, /尚未写入/);
         assert.doesNotMatch(JSON.stringify([c.notices, c.records]), /已提交|结果未知|HTTP 409|private/);
@@ -1100,7 +1107,9 @@ for (const input of [true, false]) for (const broken of [false, true]) for (cons
         assert.equal(c.session.saveUnknown, late === 'network');
         assert.equal(Boolean(c.session.conflict), late === '409');
         assert.deepEqual(c.requests, ['api/ping', '/api/chats/save']);
-        assert.deepEqual(c.records.map(r => [r.reason, r.outcome, r.status]), late === 'network' ? [['network', 'unconfirmed', undefined]] : [['conflict', 'rejected', 409]]);
+        assert.deepEqual(c.records.map(r => [r.reason, r.outcome, r.status]), [['timeout', 'unconfirmed', undefined],
+            late === 'network' ? ['network', 'unconfirmed', undefined] : ['conflict', 'rejected', 409]]);
+        assert.ok(c.notices[0].text.includes(c.records[0].text));
         assert.doesNotMatch(JSON.stringify([c.notices, c.records]), /private/);
         assert.equal(c.notices.length, 1);
         t.diagnostic(JSON.stringify({ requests: c.requests, notices: c.notices.length, unknown: c.session.saveUnknown, conflict: Boolean(c.session.conflict), steps, records: c.records }));
@@ -1113,14 +1122,15 @@ test('guarded save: historical group unknown blocks both conditional and direct 
     session.saveUnknown = true;
     await assert.rejects(c.saveChatConditional({ throwOnFailure: true }), { code: 'save_result_unknown' });
     assert.equal(await c.saveGroupChat('g', true), false);
-    assert.deepEqual([session.saveUnknown, session.pending, c.requests, c.records, c.notices], [true, undefined, [], [], []]);
+    assert.deepEqual([session.saveUnknown, session.pending, c.requests, c.notices], [true, undefined, [], []]);
+    assert.deepEqual(c.records.map(r => [r.reason, r.outcome]), Array(2).fill(['save_unknown', 'not_sent']));
 });
 
 // Exercise both entry points: member Generate and direct send with no activated member.
 function groupBatch(c, direct) {
     const noop = () => {}, members = [], controller = new AbortController();
     const scope = {
-        ...c, selected_group: 'g', online_status: 'online', menu_type: 'group_edit', this_chid: undefined,
+        ...c, captureRuntimeScope: diagnostics.captureRuntimeScope, selected_group: 'g', online_status: 'online', menu_type: 'group_edit', this_chid: undefined,
         groups: [{ id: 'g', members: ['Bob.png', 'Sue.png'], disabled_members: [] }], groupChatLoadGeneration: 1,
         characters: [...c.characters, { name: 'Sue', avatar: 'Sue.png' }], group_activation_strategy: { NATURAL: 0 },
         activateNaturalOrder: () => direct ? [] : [0, 1], groupAutoModeAbortController: controller,
@@ -1171,7 +1181,11 @@ for (const direct of [false, true]) for (const broken of [false, true]) {
         assert.deepEqual(c.requests, ['api/ping', 'api/ping', '/api/chats/group/save']);
         t.diagnostic(JSON.stringify({ ...batch.state(), requests: c.requests, unknown: session.saveUnknown, pending: !!session.pending, cause: cause.code, attempts: c.notices.length }));
         assert.deepEqual(c.notices.map(n => n.level), ['warning']);
-        assert.match(c.notices[0].text, direct ? /群聊消息保存未确认/ : /保存结果未知，未请求模型/);
+        assert.equal(c.records.length, 1);
+        assert.match(c.notices[0].text, /聊天保存 连接异常，结果未知，勿重复提交。#E\d+/);
+        assert.ok(c.notices[0].text.includes(c.records[0].text));
+        assert.match(c.notices[0].text, direct ? /已停止群聊队列和自动模式/ : /未请求模型/);
+        assert.doesNotMatch(c.notices[0].text, /计费/);
         assert.doesNotMatch(JSON.stringify([c.notices, c.records]), /private/);
         if (!direct && !broken) {
             c.notices[0].options.onclick();

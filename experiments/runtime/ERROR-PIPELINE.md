@@ -1,16 +1,29 @@
 # 运行时错误接入契约
 
-从聊天菜单打开「任务管理」→「本页错误（最近 32 条）」，按提示中的 `#E…` 找记录。数字只在当前页面有效。`#xxxxxxxx-xxx` 是另一个编号，对应「服务器请求诊断」。没有响应不猜编号；本页历史不上传、不写入设置、聊天或存储，刷新页面清空。最近 5 秒内同组件、阶段、原因、结果、本地及上游 HTTP 和请求编号合并，保留编号并累加次数。不同服务器请求不合并。
+从聊天菜单打开「任务管理」→「本页错误（最近 32 条）」，按提示中的 `#E…` 找记录。数字只在当前页面有效。`#xxxxxxxx-xxx` 是另一个编号，对应「服务器请求诊断」。没有响应不猜编号；本页历史不上传、不写入设置、聊天或存储，刷新页面、开始加载或切换聊天、切换账户时清空。面板关闭或自动查询停止时同样适用。任务接口拒绝授权时清除旧任务、请求诊断、错误详情和排队中的总线通知，只展示当次拒绝，手动重查成功后才重新接收总线通知。最近 5 秒内同组件、阶段、原因、结果、本地及上游 HTTP 和请求编号合并，保留编号并累加次数。不同服务器请求不合并。
 
 ## 宿主
 
-`reportRuntimeError({ component, stage, reason, outcome, response?, vertex?, chatCompletion?, error? })` 返回冻结的 `{ id, text, time, count, component, stage, reason, outcome, status?, upstreamStatus?, requestId? }` 或 `undefined`。显示 `item?.text`，不用响应体、异常文本、服务名等做补充。最靠近失败的分支报告；若外层必须处理相同异常，可传同一对象 `error`，只按身份复用历史中的原记录，不读取或改写异常。不要用同一个异常对象代表独立操作。不同并发操作不按全局“最后一次错误”关联。原本要抛出的异常仍原样抛出。记录与通知不能成为业务成功的条件。
+`reportRuntimeError({ component, stage, reason, outcome, response?, vertex?, chatCompletion?, error? })` 返回冻结的 `{ id, text, detail, suggestion, time, count, component, stage, reason, outcome, status?, upstreamStatus?, requestId?, vertex, action?, retries?, pauses? }` 或 `undefined`。显示 `item?.text`，不用响应体、异常文本、服务名等做补充。最靠近失败的分支报告；若外层必须处理相同异常，可传同一对象 `error`，只按身份复用历史中的原记录，不读取或改写异常。不要用同一个异常对象代表独立操作。不同并发操作不按全局“最后一次错误”关联。原本要抛出的异常仍原样抛出。记录与通知不能成为业务成功的条件。
 
 - `component`：`service hosting background tasks save generation plugin`。
 - `stage`：`check load register activate claim start dispatch provider response validate save worldbook recover list cancel review status summary retrieval commit`。选择已到达的阶段。
 - `reason`：`missing disabled denied revoked version conflict limit restart cycle activation timeout network http format empty invalid storage unknown failed`。`restart` 仅宿主服务启动次数达上限。不能按 message 猜测。映射和完整中文提示见 `public/scripts/runtime-errors.js` 的固定表。
 - `outcome`：`not_sent` 确定没派发，`rejected` 明确拒绝，`failed` 确定失败，`unknown` 可能已派发或已写入，需核对用量与回执。HTTP 失败不等于上游没收费。等待、正常取消、停用等不是故障；不能用报告触发清理、重复派发或更改重试策略。
 - `response`：实际 Fetch Response。提取 HTTP 数值和同源 `X-ST-Request-Id`（固定 8+3 位小写十六进制）；另见下文 Vertex AI 的受限响应头。不读正文，不展示或保存原始头。服务分类来自宿主构造的 ServiceError 原始码白名单，区分等待、拒绝、撤销，同时保持原 `DENIED` 对外签名。
+
+宿主异步操作在开始时用 `const ownsScope = captureRuntimeScope()` 记录本次诊断归属。切换聊天、账户或授权失效会令旧操作的 `ownsScope()` 永久为假。迟到的响应不得向新作用域报告错误、发布任务面板事件或发送通知；仍由原写入者处理回执、更新原会话保存屏障并释放锁。归属检查不是业务派发或重试凭证。
+
+## 短提示、建议与处置
+
+`text` 用于提示和原有下载入口，例如「状态接口 等待超时，可能已计费，勿重复提交。#E4」。`detail` 用于面板历史，保留组件、阶段、本地和上游 HTTP、服务器请求号、原因、核对方法和结果，另列策略建议 `suggestion`。面板另呈现 `time`、`count`。只有本次查询的所有者才能记录实际处置。普通报告、同名阶段、历史快照、异常、总线编号都不能触发或授权请求。保存、删除、任务处置结果未确认用 `unconfirmed`；不要据此推断收费。所有模型、写入、取消、核对、恢复和未知操作均不自动重发。
+
+### 任务列表（内部调用契约）
+
+1. 面板只在真正请求 `list` 时调用 `const { result, confirm, error, plan } = await requestTaskList(target, getRequestHeaders, signal, bus, priorPlan)`。首次不传 `priorPlan`。取消或计划无效返回 `{}`。直连与内置 `pageBus.api` 都由 `fetchTaskList` 发起固定的列表读取；私有信号只在调用期间关联本次传输，不从插件、总线载荷或公开诊断入口接收动作证据。总线仍用自己的信号取消与超时，通过调用号保留原始诊断。普通 `reportTaskFailure` 不返回计划；无计划的错误只显示诊断，不调度。
+2. 仅网络异常、请求自身超时和同源列表 HTTP 408/429/500/502/503/504/524 可按 10、20、40 秒重查，耗尽即停。有效 `Retry-After` 秒数或未来 GMT HTTP 日期是等待下限；无效或过期沿用退避，超过浏览器计时上限不安排。`plan.retain` 只允许在同页、同会话暂留上次结果，必须标旧并阻断操作；授权失效或切换会话清空。
+3. `plan.item.text` 不宣称已调度。有 `plan.delayMs` 才用 `plan.schedule(clock, refreshListOnly)?.text`（例如「任务列表 连接异常，10 秒后重查。#E5」）。只传同一模块 `subscribeBackgroundPolling` 返回的原始活动时钟和只读回调。时钟实例冻结，调度入口按私有身份校验；复制品、失效或隐藏时钟、空回调均不能确认调度。返回 `undefined` 时显示原提示，不宣布重查；放弃时调用 `plan.stop()`，不要另开定时器。隐藏等待时 `plan.pause()`，恢复后再次 `schedule`，依单调时钟计算剩余等待，不接受外部指定的延迟。重查回调确认当前视图仍有效后，用相同页、请求头函数、总线和新的请求信号把原计划作为 `priorPlan` 传给 `requestTaskList`；共享时钟实际唤醒回调后才可消费一次，单纯经过等待时间无效。只有真实发起读取才计数，失败用新计划。计划没有派发方法。
+4. 关闭、切换、手动刷新或放弃等待时先 `plan.stop()` 并取消进行中的请求，原计划不可再用。仅当重查获得本机列表接口的有效数据、面板仍是同一视图并完成渲染后，调用返回的 `confirm?.()`；网络联通、可见、停止或取消都不能标记恢复。冻结快照原位更新 `action`、`retries` 和 `pauses`，不复活已淘汰记录。不同有处置权的读取不合并；普通记录仍按原窗口合并，Vertex 与其他请求分开。
 
 ## 同页插件
 
@@ -30,7 +43,8 @@ const text = SillyTavern.getContext().runtimeErrors?.report({
 - `claim` 的 busy、保存前短暂 stale、等待授权、倒计时取消和无需更新不报错；已确认冲突、配置回调异常、无效回执与 HTTP 失败分别报告。只在收到有效 reserved/token 后继续；请求 start 之后若确认丢失，原流程仍走 unknown，不改为 skip/release，不自动调用模型。用户应在任务管理核对回执与用量，只有原目标、版本、期限和校验均允许时才手动恢复。恢复只写本地结果，不请求模型。重复监听或同一异常不应覆盖本次的具体原因。
 - 任务查询经 `st.server.tasks` 总线时，总线仍对调用方抛 `HANDLER_FAILED`，页面用总线内部调用号关联最初的 HTTP 诊断，最多保留 32 个编号。聊天保存使用现有写前拒绝白名单，409 仍提供下载本地副本的入口；未确认写入仍受保存屏障保护。当前服务器请求诊断只覆盖部分生成和代理路由，保存、任务、回执通常没有请求号；不补造编号。
 - 单聊和群聊保存的守卫检查失败由本次请求的 `onGuardFailure` 接管，记录 `save/check/not_sent`（本次写入未发送），只使用检查给出的 `network`、`protocol`、`maintenance` 或 `unknown`。维护期间成功且协议相符的检查仍允许保存。守卫对直接调用者保留本地 409 兼容响应，不把它当作写入回执。未接管提示时仍用守卫提示。只有实际写入的 HTTP 409 才显示该状态码。单聊原有写入屏障和 JSONL 下载入口保留；未确认的历史写入不会被检查结果清除。
-- 保存通知按本次保存去重。已有可下载的 JSONL 提示时，外层生成停止但不再弹通用错误；否则回复保存失败时可从结果下载提示查看具体诊断。通知层同步异常不改变保存结果、原失败对象和写入锁的释放时机。
+- 保存观察期限仍为 30 秒。等待锁、压缩或写前检查超时为 `save/check/timeout/not_sent`，实际提交后超时为 `save/save/timeout/unconfirmed`，两者都保留原始异常；只有原写入者能处理迟到回执并释放锁，观察者不重发、不重复通知。上次结果未知而阻止新写入用 `save/check/save_unknown/not_sent`；生成派发前因等待超时或保存未确认而拒绝时用 `generation/check` 的 `save_wait` 或 `save_unknown`，不推断计费。
+- 保存通知按本次保存去重。已有可下载的 JSONL 提示时，外层生成停止但不再弹通用错误；否则，生成前保存遭拒时由 `Generate` 在同一编号的提示中说明未请求模型并提供原输入下载。回复保存失败时可从结果下载提示查看具体诊断。通知层同步异常不改变保存结果、原失败对象和写入锁的释放时机。
 - 状态校准单独使用 `stage: 'calibration'`。执行按钮每次创建一个独立的可写 `trace`，传给 `executeGCProcess(trace)`；原有无参调用仍可用。组装提示词时为 `not_sent`，空提示词为 `prompt`。进入原有 `llm` 请求后按 `unknown` 处理（API 已确认的本地配置错误除外），将原生响应交给桥；空回复和无法解析的回复分别为 `empty` 和 `format`。不要为诊断改变代理的 `purpose`、补发请求或复用上次点击的响应。应用校准是另一项本地操作，输入无效为 `invalid`，写入抛错或明确返回 false 为 `storage/unconfirmed`，不沿用模型请求的计费提示。状态宏渲染失败在原位置显示固定文字，不在每次渲染时增加历史或弹窗。
 
 ## 主生成与向量数据库

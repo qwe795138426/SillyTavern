@@ -125,25 +125,11 @@ import { MessageFormatter } from './message-formatter.js';
 import { listActions, registerAction } from './actions.js';
 import { registerBackgroundEffect, schedulePluginEffects } from './background-generation.js';
 import { pageBus } from './util/runtime-bus.js';
-import { runtimeErrors, reportTaskFailure } from './runtime-errors.js';
+import { runtimeErrors, fetchTaskList } from './runtime-errors.js';
 
 pageBus.expose('st.server', 1, {
-    async tasks({ page = 0 } = {}, { signal, id }) {
-        if (!Number.isSafeInteger(page) || page < 0) throw new Error('Invalid page');
-        let response;
-        try {
-            response = await fetch('/api/background-generation/tasks', {
-                method: 'POST', headers: getRequestHeaders(), signal, cache: 'no-store',
-                body: JSON.stringify({ action: 'list', page }),
-            });
-            if (!response.ok) throw new Error('Task list unavailable');
-            const result = await response.json();
-            if (!Array.isArray(result?.tasks)) throw Error('Invalid task list');
-            return result;
-        } catch (error) {
-            if (!signal.aborted) reportTaskFailure({ stage: 'list', response, error, callId: id });
-            throw error;
-        }
+    async tasks({ page = 0 } = {}, context) {
+        return fetchTaskList(page, getRequestHeaders(), context);
     },
     async health(_, { signal }) {
         const result = await fetch('/api/ping?extend=1', { method: 'POST', headers: getRequestHeaders(), signal, cache: 'no-store' });

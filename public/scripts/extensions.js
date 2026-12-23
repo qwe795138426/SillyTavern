@@ -42,7 +42,7 @@ const activeExtensions = new Set();
 
 /** @type {ReturnType<typeof import('./extension-services.js').createExtensionServices> | undefined} */
 let serviceHost;
-import { reportRuntimeError } from './runtime-errors.js';
+import { captureRuntimeScope, reportRuntimeError } from './runtime-errors.js';
 import { pageBus } from './util/runtime-bus.js';
 let serviceSwitch = 0;
 let removeServiceCenter;
@@ -72,9 +72,10 @@ async function startHostedStatus() {
     const owner = 'third-party/Anima-Memory-System';
     if (hostingStarted || !activeExtensions.has(owner) || extension_settings.disabledExtensions.includes(owner)) return;
     hostingStarted = true;
+    const ownsScope = captureRuntimeScope();
     let stage = 'check', reason = 'network', host;
     function warn(reason, error = undefined, response = undefined) {
-        if (reason === 'pending') return;
+        if (!ownsScope() || reason === 'pending') return;
         const item = reportRuntimeError({ component: 'hosting', stage, reason, outcome: stage === 'activate' ? 'failed' : 'not_sent', error, response });
         try { if (item) toastr.warning(item.text); } catch { /* History remains available without toasts. */ }
     }
