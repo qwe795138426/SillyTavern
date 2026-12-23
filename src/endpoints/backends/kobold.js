@@ -94,14 +94,19 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
 
     try {
         const url = request.body.streaming ? `${request.body.api_server}/extra/generate/stream` : `${request.body.api_server}/v1/generate`;
+        const started = Date.now();
         const response = await fetch(url, { method: 'POST', redirect: 'error', ...args });
         markProviderFailure(response, response_generate);
         if (request.body.streaming) return await forwardFetchResponse(response, response_generate);
+        try {
+            request.recordProviderStep?.('upstream', response.status, Date.now() - started);
+        } catch { /* Diagnostics must not replace the provider response. */ }
         if (!response.ok) {
             const errorText = await response.text();
             let message = errorText;
             try { message = JSON.parse(errorText)?.detail?.msg || errorText; } catch { /* Plain text error. */ }
-            return response_generate.status(400).send({ error: { message } });
+            // Preserve rate limiting without passing provider auth challenges or other statuses through.
+            return response_generate.status(response.status === 429 ? 429 : 400).send({ error: { message } });
         }
         const data = await response.json();
         const reply = data?.results?.[0]?.text;

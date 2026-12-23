@@ -1,3 +1,4 @@
+import { reportRuntimeError, runtimeErrors } from './runtime-errors.js';
 import { subscribeBackgroundPolling } from './util/background-polling.js';
 import { effectInput } from './util/background-effect-input.js';
 import { sha256 } from '../lib.js';
@@ -9,6 +10,7 @@ import { uuidv4 } from './utils.js';
 
 import { runtimeEvents } from './util/runtime-bus.js';
 const endpoint = '/api/background-generation';
+const receiptStates = new Set(['pending', 'stale', 'busy', 'reserved', 'running', 'skipped', 'done', 'unknown', 'unavailable']);
 let current;
 let watchClock;
 let initialized = false;
@@ -69,10 +71,19 @@ export function registerBackgroundEffect(op, enabled, run, recover = undefined) 
     };
 }
 
+function warnEffect(text, options = undefined) {
+    try { toastr.warning(text, undefined, options); } catch { /* Notifications must not interrupt settlement. */ }
+}
+
+function configurationFailure() {
+    const item = reportRuntimeError({ component: 'background', stage: 'check', reason: 'failed', outcome: 'not_sent' });
+    if (item?.count === 1) warnEffect(item.text);
+}
+
 function configuredEffects() {
     const names = [];
     for (const [op, handler] of effects) {
-        try { if (handler.enabled()) names.push(op); } catch { console.warn('Background plugin configuration unavailable'); }
+        try { if (handler.enabled()) names.push(op); } catch { configurationFailure(); }
     }
     return names;
 }
@@ -148,7 +159,7 @@ export function schedulePluginEffects(message, ops) {
         try {
             const handler = effects.get(op);
             if (handler?.enabled()) queued.ops.set(op, handler.key);
-        } catch { console.warn('Plugin configuration unavailable'); }
+        } catch { configurationFailure(); }
     }
     scheduleEffects();
     return true;
@@ -216,11 +227,10 @@ export async function processBackgroundEffects(timerOwner = undefined) {
         && allowed() && replyHash() === reply;
     // Registration keys are extension input. Never echo them in diagnostics or HTML toasts.
     const label = op => op === 'anima.status' ? 'Anima 自动状态' : op === 'anima.summary' ? 'Anima 总结' : '后台插件';
-    const warn = op => {
+    const warn = (op, detail) => {
         if (warned.has(last)) return;
         warned.add(last);
-        const prefix = op === 'anima.status' ? 'Anima 自动状态未确认（不是主回复）。打开任务管理查看阶段及可恢复结果。' : `${label(op)} 的目标或执行结果无法确认。`;
-        toastr.warning(`${prefix}已停止自动重发，请核对聊天、插件记录和用量。`, undefined, { timeOut: 0, closeButton: true });
+        warnEffect(`${label(op)} · ${detail}`, { timeOut: 0, closeButton: true });
     };
     let revisit;
     processing.add(last);
@@ -231,27 +241,56 @@ export async function processBackgroundEffects(timerOwner = undefined) {
             if (ordinary && (queued.ops.get(op) !== handler.key || !queued.ops.delete(op))) continue;
             let token, settled, phase, renewal;
             let started = false, startRequested = false, issued = false, closed = false, prepared = false, scheduled = false;
+            let detail, syncingWorldbook = false;
+            const changedReply = new Error('Changed reply');
+            const failure = (stage, reason, outcome, response = undefined, error = undefined) => {
+                detail ??= reportRuntimeError({ component: 'background', stage, reason, outcome, response, error })?.text;
+                return detail ?? '结果未确认，请核对回执与用量，勿重复提交。';
+            };
+            const diagnose = input => {
+                if (closed || !['anima.status', 'anima.summary'].includes(op)) return false;
+                try {
+                    // Bind to this invocation, not a global last error or a plugin-provided ID.
+                    detail ??= runtimeErrors.report({ stage: op === 'anima.status' ? 'status' : 'summary',
+                        reason: syncingWorldbook && input.reason === 'storage' ? 'worldbook' : input.reason, response: input.response, outcome: startRequested ? 'unknown' : 'not_sent' });
+                    return !!detail;
+                } catch { return false; }
+            };
             const binding = scheduling;
             const trace = op === 'anima.status' && typeof handler.recover === 'function';
             const stopRenewal = () => {
                 if (renewal !== undefined) clearInterval(renewal);
                 renewal = undefined;
             };
-            const rpc = async (action, range = undefined, detail = {}) => {
-                if (!valid()) throw new Error('Changed reply');
-                const result = await fetch(endpoint + '/effects', {
-                    method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
-                    body: JSON.stringify({ ...dest, op, reply, token, action, range, phase, ordinary, version: getChatVersion(), ...(trace && { trace, ...detail }) }),
-                });
-                if (!result.ok) {
-                    if (action === 'renew' && [400, 401, 403, 404].includes(result.status)) stopRenewal();
-                    throw new Error('Receipt unavailable');
+            const rpc = async (action, range = undefined, progressData = {}) => {
+                if (!valid()) throw changedReply;
+                const stage = action === 'claim' || action === 'start' ? action : started ? 'commit' : 'check';
+                const required = !['renew', 'checkpoint'].includes(action) && !(action === 'progress' && progressData.phase);
+                let result, data;
+                try {
+                    result = await fetch(endpoint + '/effects', {
+                        method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
+                        body: JSON.stringify({ ...dest, op, reply, token, action, range, phase, ordinary, version: getChatVersion(), ...(trace && { trace, ...progressData }) }),
+                    });
+                    if (!result.ok) {
+                        if (action === 'renew' && [400, 401, 403, 404].includes(result.status)) stopRenewal();
+                        throw new Error('Receipt unavailable');
+                    }
+                    data = await result.json();
+                    if (!receiptStates.has(data?.state)) throw Error('Invalid receipt');
+                } catch (error) {
+                    if (required) failure(stage, !result ? 'network' : result.ok ? 'format' : 'http', startRequested ? 'unknown' : 'not_sent', result, error);
+                    throw error;
                 }
-                const data = await result.json();
                 // A rejected renewal is definitive even if a save began during the RPC.
                 if (action === 'renew' && data.state !== 'running') stopRenewal();
-                if (typeof runtimeEvents !== 'undefined' && action !== 'renew' && !(trace && action === 'progress' && detail.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
-                if (!valid() || (data.state === 'stale' && action !== 'claim')) throw new Error('Changed reply');
+                if (typeof runtimeEvents !== 'undefined' && action !== 'renew' && !(trace && action === 'progress' && progressData.phase)) runtimeEvents.emit('effect', { op: label(op), action, state: data.state });
+                if (!valid() || (data.state === 'stale' && action !== 'claim')) {
+                    if (required) failure(stage, 'conflict', startRequested ? 'unknown' : 'not_sent', result);
+                    throw changedReply;
+                }
+                if (action === 'start' && data.state !== 'running') failure(stage, 'unknown', 'unknown', result);
+                if (action === 'progress' && !started && data.state === 'skipped') failure('check', 'missing', 'rejected', result);
                 return data;
             };
             const owns = matches => !closed && epoch === pageEpoch && !pageSuspended && valid(matches) && effects.get(op) === handler && handler.enabled()
@@ -322,7 +361,7 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                         queued.ops.set(op, handler.key);
                         revisit = 1000 * 2 ** queued.claimRetries++;
                     } else {
-                        toastr.warning(`本页未启动 ${label(op)}。聊天与服务器记录不一致，请先保留本地编辑，再核对已保存的回复。`);
+                        warnEffect(`本页未启动 ${label(op)}。${failure('claim', 'conflict', 'rejected')}。请保留本地编辑。`);
                         if (ordinary) queued.ops.clear();
                     }
                     return;
@@ -333,14 +372,21 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                     revisit = Math.max(1500, claim.retryAfter + 250);
                     return;
                 }
-                if (claim.state === 'unknown') warn(op);
+                if (claim.state === 'unknown' && !warned.has(last)) warn(op, failure('claim', 'unknown', 'unknown'));
+                // A background reply may legitimately exclude this operation from its allowlist.
+                if (ordinary && claim.state === 'unavailable') warnEffect(failure('claim', 'denied', 'rejected'));
                 if (claim.state !== 'reserved') continue;
-                if (!current() || typeof claim.token !== 'string' || !claim.token) return;
+                if (!current()) return;
+                if (typeof claim.token !== 'string' || !claim.token) {
+                    warnEffect(failure('claim', 'format', 'not_sent'));
+                    return;
+                }
                 token = claim.token;
-                const result = await handler.run({ index, last, current, begin, check, beginRange, finishRange, ordinary,
+                const result = await handler.run({ index, last, current, diagnose, begin, check, beginRange, finishRange, ordinary,
                     ...(trace && {
                         async report(stage, httpStatus) {
                             if (!started || !current()) return;
+                            syncingWorldbook = stage === 'worldbook';
                             // Expose only known stage names, never plugin-supplied text or data.
                             if (typeof runtimeEvents !== 'undefined' && ['first', 'received', 'parsed', 'invalid', 'network', 'timeout', 'http', 'empty', 'format', 'cancelled', 'save', 'written', 'worldbook', 'unchanged'].includes(stage)) {
                                 runtimeEvents.emit('effect', { op: label(op), action: 'progress', state: stage });
@@ -376,8 +422,9 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                 // A live listener may have re-enqueued this same operation while
                 // it was running. Only a confirmed commit consumes that trigger.
                 if (ordinary && action === 'done' && outcome.state === 'done') queued.ops.delete(op);
-                if (outcome.state === 'unknown' || (startRequested && outcome.state !== 'done')) warn(op);
-                if (action === 'release') toastr.info(`${label(op)} 暂未执行，请在插件空闲后重试。`);
+                if (outcome.state === 'unknown' || (startRequested && outcome.state !== 'done')) warn(op, failure(started ? 'commit' : 'start', 'unknown', 'unknown'));
+                else if (detail) warnEffect(detail);
+                if (action === 'release' && !detail) toastr.info(`${label(op)} 暂未执行，请在插件空闲后重试。`);
             } catch (error) {
                 closed = true;
                 if (typeof runtimeEvents !== 'undefined') runtimeEvents.emit('effect', { op: label(op), action: 'interrupted', state: startRequested ? 'unknown' : 'not_started' });
@@ -391,10 +438,11 @@ export async function processBackgroundEffects(timerOwner = undefined) {
                         phase = 'disabled';
                     }
                 }
+                const notice = failure(startRequested ? 'dispatch' : 'check', 'failed', startRequested ? 'unknown' : 'not_sent', undefined, error);
                 if (token && valid()) await rpc(startRequested ? 'unknown' : 'release').catch(() => {});
-                if (startRequested) warn(op);
-                else if (valid()) toastr.warning(`本页未启动 ${label(op)}，无法完成执行前检查。请检查连接和任务管理面板。`);
-                if (error?.message === 'Changed reply') return;
+                if (startRequested) warn(op, notice);
+                else if (valid()) warnEffect(`本页未启动 ${label(op)}。${notice}`);
+                if (error === changedReply) return;
             } finally {
                 closed = true;
                 stopRenewal();
@@ -411,7 +459,13 @@ export async function processBackgroundEffects(timerOwner = undefined) {
 }
 
 // Explicit local commit only. This path has no model callback, claim, begin or dispatch ticket.
-export async function recoverAnimaStatus(task) {
+export async function recoverAnimaStatus(task, { onFailure } = {}) {
+    let failure;
+    const diagnose = (reason, response = undefined, error = undefined) => {
+        failure ??= reportRuntimeError({ component: 'tasks', stage: 'recover', reason, outcome: 'unconfirmed', response, error });
+        try { onFailure?.(failure); } catch { /* Keep the original recovery result. */ }
+        return !!failure;
+    };
     const op = 'anima.status';
     const handler = effects.get(op);
     const dest = target();
@@ -427,20 +481,33 @@ export async function recoverAnimaStatus(task) {
         && owner.confirmed() && replyHash() === reply && (prepared || version === getChatVersion());
     const rpc = async (action, phase = undefined) => {
         if (!current()) throw Error('Status target changed');
-        const response = await fetch(endpoint + '/effects', {
-            method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
-            body: JSON.stringify({ ...dest, ordinary: !last.extra?.background_id, version: getChatVersion(), op, action, reply, token, phase,
-                recoverUntil: task.plugins?.find(p => p.op === op)?.recoverUntil }),
-        });
-        if (!response.ok) throw Error('Receipt unavailable');
-        return response.json();
+        let response;
+        try {
+            response = await fetch(endpoint + '/effects', {
+                method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
+                body: JSON.stringify({ ...dest, ordinary: !last.extra?.background_id, version: getChatVersion(), op, action, reply, token, phase,
+                    recoverUntil: task.plugins?.find(p => p.op === op)?.recoverUntil }),
+            });
+            if (!response.ok) throw Error('Receipt unavailable');
+            return await response.json();
+        } catch (error) {
+            if (action !== 'progress' && action !== 'unknown') diagnose(!response ? 'network' : response.ok ? 'format' : 'http', response, error);
+            throw error;
+        }
     };
     processing.add(last);
     try {
         const result = await rpc('recover');
-        if (result.state !== 'running' || !result.token || !result.data || !current()) return false;
+        if (result?.state !== 'running' || !result.token || !result.data || !current()) {
+            const refused = ['unavailable', 'stale'].includes(result?.state);
+            diagnose(refused || (result?.token && result?.data) ? 'conflict' : 'format');
+            return false;
+        }
         token = result.token;
         const ok = await handler.recover({ last, index: chat.length - 1, current, needsValidation: result.needsValidation === true,
+            diagnose(input) {
+                try { return !closed && diagnose(input.reason); } catch { return false; }
+            },
             async check() {
                 if ((await rpc('check')).state !== 'running' || !current()) throw Error('Status recovery expired');
             },
@@ -452,9 +519,13 @@ export async function recoverAnimaStatus(task) {
                     && effects.get(op) === handler && handler.enabled() && version === getChatVersion() && owner.matches() };
             },
         }, result.data);
-        if (ok !== true || !current()) return false;
+        if (ok !== true || !current()) {
+            if (!failure) diagnose(ok === true ? 'conflict' : 'storage');
+            return false;
+        }
         const done = await rpc('done');
         token = undefined;
+        if (done.state !== 'done') diagnose('unknown');
         return done.state === 'done';
     } finally {
         if (token) await rpc('unknown').catch(() => {});
@@ -657,7 +728,8 @@ function watch() {
                 if (job.state === 'failed' && dest.id) toastr.warning('后台任务未获得可保存的文本。');
                 if (job.state === 'interrupted' && warnedInterruption !== job.id) {
                     warnedInterruption = job.id;
-                    toastr.warning('服务重启时后台任务已中断，未自动重发。请核对现有回复及用量后决定是否重新生成。');
+                    const item = reportRuntimeError({ component: 'generation', stage: 'recover', reason: 'unknown', outcome: 'unknown' });
+                    warnEffect(`服务重启时后台任务已中断，未自动重发。${item?.text ?? '请核对现有回复及用量。'}`);
                 }
                 if (job.state === 'saved' && isGenerating()) {
                     watchClock.schedule(poll, 1500);

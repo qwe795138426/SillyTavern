@@ -42,6 +42,7 @@ const activeExtensions = new Set();
 
 /** @type {ReturnType<typeof import('./extension-services.js').createExtensionServices> | undefined} */
 let serviceHost;
+import { reportRuntimeError } from './runtime-errors.js';
 import { pageBus } from './util/runtime-bus.js';
 let serviceSwitch = 0;
 let removeServiceCenter;
@@ -71,30 +72,55 @@ async function startHostedStatus() {
     const owner = 'third-party/Anima-Memory-System';
     if (hostingStarted || !activeExtensions.has(owner) || extension_settings.disabledExtensions.includes(owner)) return;
     hostingStarted = true;
+    let stage = 'check', reason = 'network', host;
+    function warn(reason, error = undefined, response = undefined) {
+        if (reason === 'pending') return;
+        const item = reportRuntimeError({ component: 'hosting', stage, reason, outcome: stage === 'activate' ? 'failed' : 'not_sent', error, response });
+        try { if (item) toastr.warning(item.text); } catch { /* History remains available without toasts. */ }
+    }
     try {
         const response = await fetch('/api/background-generation/hosting', { cache: 'no-store' });
-        if (!response.ok || !(await response.json()).active) return;
+        if (!response.ok) return warn('http', undefined, response);
+        reason = 'format';
+        const config = await response.json();
+        if (config.active === false) return;
+        if (config.active !== true) return warn(reason);
+        stage = 'load';
+        reason = 'failed';
         const plugin = await import('/scripts/extensions/third-party/Anima-Memory-System/index.js');
+        if (typeof plugin.inspectStatusPilot !== 'function' || typeof plugin.setStatusPilot !== 'function') return warn('version');
         const { createRuntimeScheduler } = await import('./util/runtime-scheduler.js');
         const { installBackgroundScheduling } = await import('./background-generation.js');
         await setExtensionServicesEnabled(true);
-        const host = serviceHost;
+        host = serviceHost;
         for (let i = 0; i < 300 && !plugin.inspectStatusPilot(); i++) await new Promise(resolve => setTimeout(resolve, 100));
-        if (!host || serviceHost !== host || !plugin.inspectStatusPilot() || extension_settings.disabledExtensions.includes(owner)) throw Error('Unavailable');
+        if (extension_settings.disabledExtensions.includes(owner)) return;
+        if (!host || serviceHost !== host) return warn('revoked');
+        const pilot = plugin.inspectStatusPilot();
+        if (!pilot) return warn('timeout');
+        stage = 'register';
         const release = installBackgroundScheduling({ scheduler: createRuntimeScheduler(), getAccount: getContext().getCurrentUserHandle, statusOnly: true });
+        let connected = false;
         try {
-            if (!plugin.setStatusPilot('active')) throw Error('Unavailable');
-            const index = host.api.list().findIndex(entry => entry.owner === owner && entry.id === 'anima.status' && entry.version === 1);
+            const registered = plugin.setStatusPilot('active');
+            if (!registered && pilot.pending) return;
+            const services = host.api.list();
+            const index = services.findIndex(entry => entry.id === 'anima.status');
+            if (index < 0) return warn(registered ? 'missing' : 'failed');
+            if (services[index].version !== 1) return warn('version');
+            if (!registered || services[index].owner !== owner) return warn('conflict');
             const entry = host.diagnostics()[index];
-            if (entry?.decision !== 'pending') throw Error('Unavailable');
+            if (entry?.decision === 'denied' || entry?.decision === 'revoked') return warn(entry.decision);
+            if (entry?.decision !== 'pending') return warn('conflict');
+            stage = 'activate';
             await host.manage(entry.key, 'allow');
-            if (!plugin.inspectStatusPilot()?.connected) throw Error('Unavailable');
-        } catch (error) {
-            release();
-            throw error;
+            connected = Boolean(plugin.inspectStatusPilot()?.connected);
+            if (!connected) return warn('unknown');
+        } finally {
+            if (!connected) release();
         }
-    } catch {
-        toastr.warning('Anima 自动状态托管启动未确认，请检查服务中心。');
+    } catch (error) {
+        warn(host?.failureReason(error) ?? reason, error);
     }
 }
 

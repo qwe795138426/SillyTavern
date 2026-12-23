@@ -1,3 +1,4 @@
+import * as diagnostics from '../public/scripts/runtime-errors.js';
 // node --test tests/long-chat-paths.test.mjs
 // node tests/long-chat-paths.test.mjs --bench [directory with script.js and bm25_engine.js]
 import assert from 'node:assert/strict';
@@ -43,6 +44,7 @@ async function save(size) {
     const old = JSON.parse(JSON.stringify(chat));
     let wire, hashMs = 0, digests = 0;
     const saveChat = functions(['saveChat', 'ChatSaveDeadline', 'writeChatSnapshot', 'getChatVersion', 'chatSnapshot'], {
+        ...diagnostics,
         chat, chat_metadata: metadata, this_chid: 0, characters: [{ avatar: session.avatar, name: 'A', chat: session.fileName }],
         loadedChat: session, chatLoadGeneration: 1, chatLoadFailed: false, isChatLoading: false, areChatSavesPaused: false, selected_group: null, streamingProcessor: null, createChatDelta, serializeChatRows,
         getRequestHeaders: () => ({}), compressRequest: async req => req,

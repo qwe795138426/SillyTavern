@@ -1,3 +1,12 @@
+import { reportRuntimeError } from './runtime-errors.js';
+
+const failures = new WeakMap();
+const serviceReasons = new Map(Object.entries({
+    MISSING: 'missing', DISABLED: 'disabled', DENIED: 'denied', REVOKED: 'revoked', CLOSED: 'revoked', VERSION: 'version',
+    INVALID_VERSION: 'version', DUPLICATE: 'conflict', LIMIT: 'limit', RESTART_LIMIT: 'restart', CYCLE: 'cycle',
+    ACTIVATION_TIMEOUT: 'timeout', ACTIVATION: 'activation', INVALID_DEPENDENCIES: 'invalid', INVALID_SERVICE: 'invalid',
+}));
+
 /** Errors exposed by the experimental, page-local v1 service contract. */
 export class ServiceError extends Error {
     constructor(code, path, detail = '') {
@@ -5,6 +14,7 @@ export class ServiceError extends Error {
         this.name = 'ServiceError';
         this.code = code;
         this.path = path;
+        failures.set(this, serviceReasons.get(code) ?? 'failed');
     }
 }
 
@@ -169,7 +179,13 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
             const entry = entries.get(key);
             if (!entry) throw new ServiceError('MISSING', path);
             if (disabled.has(entry.owner) || entry.stopped) throw new ServiceError('DISABLED', path);
-            if (!['trusted', 'allowed'].includes(entry.decision)) throw new ServiceError('DENIED', path);
+            if (!['trusted', 'allowed'].includes(entry.decision)) {
+                const error = new ServiceError('DENIED', path);
+                // Preserve the public DENIED code even while waiting for the first decision.
+                if (entry.decision === 'pending') failures.set(error, 'pending');
+                if (entry.decision === 'revoked') failures.set(error, 'revoked');
+                throw error;
+            }
             if (!choices.includes(entry.version)) throw new ServiceError('VERSION', path, `requested ${choices}, available ${entry.version}`);
             if (entry.failures >= maxFailures) throw new ServiceError('RESTART_LIMIT', path);
             if (selected.has(key)) return;
@@ -332,7 +348,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         }
     }
     return {
-        diagnostics, manage,
+        diagnostics, manage, failureReason: error => failures.get(error),
         api: Object.freeze({ version: 1, list, register, resolve }),
         disable(owner) {
             disabled.add(owner);
@@ -384,6 +400,7 @@ export function mountServiceCenter(host) {
     dialog.id = 'runtime_services';
     dialog.setAttribute('aria-label', '运行时服务管理');
     const rows = element('div', '');
+    let operationId = 0;
     const notice = element('p', '');
     notice.setAttribute('role', 'status');
     function render() {
@@ -402,13 +419,17 @@ export function mountServiceCenter(host) {
             controls.className = 'flex-container';
             function add(action) {
                 controls.append(button(action, actions[action], async () => {
+                    const current = ++operationId;
                     notice.textContent = '';
                     try {
                         const operation = host.manage(item.key, action);
                         render();
                         await operation;
-                    } catch {
-                        notice.textContent = '操作未完成。请刷新状态，连续失败达到上限时请停用后再启用。';
+                    } catch (error) {
+                        const reason = host.failureReason(error) ?? 'failed';
+                        if (current !== operationId && reason === 'revoked') return;
+                        const failure = reason === 'pending' ? undefined : reportRuntimeError({ component: 'service', stage: 'activate', reason, outcome: 'failed', error });
+                        if (current === operationId) notice.textContent = reason === 'pending' ? '等待依赖服务授权' : failure?.text ?? '操作失败';
                     }
                     render();
                 }));

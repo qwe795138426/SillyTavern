@@ -1,3 +1,4 @@
+import * as diagnostics from '../public/scripts/runtime-errors.js';
 // Synthetic DOM and deterministic monotonic time; exercise both real clients together.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -33,6 +34,7 @@ function page() {
     const timers = new Map(), calls = [], handlers = [];
     let time = 0, seq = 0;
     const scope = {
+        ...diagnostics,
         document, window, performance: { now: () => time },
         setTimeout(fn, delay) { timers.set(++seq, { fn, at: time + delay }); return seq; },
         clearTimeout(id) { timers.delete(id); },
@@ -43,7 +45,7 @@ function page() {
         getChatVersion: () => 'v1', isGenerating: () => false, syncRemoteChat() {},
         async fetch(url, options) {
             const { promise, resolve, reject } = Promise.withResolvers();
-            calls.push({ time, url, ...options, reject, body: JSON.parse(options.body), answer: data => resolve({ ok: true, headers: { get: () => 'v1' }, json: () => data }) });
+            calls.push({ time, url, ...options, reject, resolve, body: JSON.parse(options.body), answer: data => resolve({ ok: true, headers: { get: () => 'v1' }, json: () => data }) });
             return promise; // deliberately ignore abort, even after a fresh request starts
         },
     };
@@ -244,4 +246,47 @@ test('duplicate init, hidden cancellation, late results, BFCache and dialog reop
     p.find('关闭').click();
     p.window.dispatchEvent(new Event('pagehide'));
     assert.equal(p.timers.size, 0);
+});
+
+test('panel cancellation and list failures stay separate; a hidden late rejection is silent', async () => {
+    const p = page();
+    p.init();
+    p.entry.click();
+    p.calls[1].answer(list('private-file'));
+    await tick();
+    p.find('取消生成').click();
+    p.calls.at(-1).reject(Error('private-cancel'));
+    await tick();
+    p.calls.at(-1).reject(Error('private-list'));
+    await tick();
+    const [listError, cancelError] = diagnostics.recentRuntimeErrors();
+    assert.deepEqual([listError.stage, cancelError.stage, cancelError.outcome], ['list', 'cancel', 'unconfirmed']);
+    assert.ok(p.find(`${cancelError.text} · ${listError.text}`));
+    assert.doesNotMatch(JSON.stringify([listError, cancelError]), /private/);
+    p.find('刷新').click();
+    p.hide(true);
+    p.calls.at(-1).reject(Error('late'));
+    await tick();
+    assert.equal(diagnostics.recentRuntimeErrors()[0], listError);
+    assert.equal(p.calls.filter(item => item.body.action === 'cancel').length, 1);
+});
+
+test('an explicit review rejection remains visible after the follow-up list and is not replayed', async () => {
+    const p = page();
+    p.init();
+    p.entry.click();
+    const rows = list('private');
+    rows.tasks[0].generation = { phase: 'unknown', state: 'interrupted', reviewKey: 'private-key' };
+    p.calls[1].answer(rows);
+    await tick();
+    p.find('已核对用量').click();
+    p.calls.at(-1).resolve(new Response('private', { status: 409 }));
+    await tick();
+    p.calls.at(-1).answer(rows);
+    await tick();
+    const item = diagnostics.recentRuntimeErrors()[0];
+    assert.deepEqual([item.stage, item.reason, item.status, item.outcome], ['review', 'conflict', 409, 'rejected']);
+    assert.ok(p.find(item.text));
+    assert.doesNotMatch(item.text, /private/);
+    assert.equal(p.calls.filter(c => c.body.action === 'review').length, 1);
 });

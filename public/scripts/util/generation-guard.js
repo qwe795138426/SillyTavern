@@ -23,26 +23,33 @@ export function installGenerationGuard({ check, notice, unknown }) {
             input = probe;
             init = undefined;
         } else if (!paid.test(url.pathname) && !writing) return original(input, init);
-        if (!await check(writing)) {
+        const beforeWrite = writing && init?.onSaveCheck?.();
+        if (!await check(writing, handled)) {
             if (writing) return Response.json({ error: 'version_conflict' }, { status: 409 });
             throw new Error('Generation unavailable');
         }
         if (!writing && init?.beforeGeneration) await init.beforeGeneration(init.headers);
         // No await between this check and fetch. Waiting for ping or a pending
         // save can invalidate the turn even when the filename is unchanged.
-        if (!writing) init?.assertTarget?.(init.headers);
+        if (writing) beforeWrite?.();
+        else init?.assertTarget?.(init.headers);
+        // A page-owned save or generation has one notice with its local recovery action.
+        // Direct fetch callers and adapters without that owner still need the guard notice.
+        function handled(reason, preflight = false) {
+            try { return init?.onGuardFailure?.(reason, preflight) === true; } catch { return false; }
+        }
         try {
             const result = await original(input, { ...init, redirect: 'error' });
             if (writing) return result;
             if (result.status === 409 || result.status === 503) {
                 const code = (await result.clone().json().catch(() => null))?.error?.code;
-                if (code === 'generation_maintenance') notice('服务器维护中，未发送新请求。');
-                else if (code === 'generation_protocol') notice('页面版本不兼容，请保留草稿并刷新。');
-                else if (code === 'generation_replay' || code === 'generation_unconfirmed') unknown();
-            } else if (result.status >= 500) unknown();
+                if (code === 'generation_maintenance' && !handled('maintenance')) notice('服务器维护中，未发送新请求。');
+                else if (code === 'generation_protocol' && !handled('protocol')) notice('页面版本不兼容，请保留草稿并刷新。');
+                else if ((code === 'generation_replay' || code === 'generation_unconfirmed') && !handled('unknown')) unknown();
+            } else if (result.status >= 500 && !handled('unknown')) unknown();
             return result;
         } catch (error) {
-            if (!writing) unknown();
+            if (!writing && !handled('network')) unknown();
             throw error;
         }
     };

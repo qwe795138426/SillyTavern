@@ -1,3 +1,4 @@
+import * as diagnostics from '../public/scripts/runtime-errors.js';
 // node --test tests/chat-version.test.mjs
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -86,7 +87,7 @@ const groupSource = fs.readFileSync(new URL('../public/scripts/group-chats.js', 
 const groupCode = parse(groupSource, { ecmaVersion: 'latest', sourceType: 'module' }).body.map(n => n.declaration ?? n)
     .filter(n => ['captureGroupSession', 'loadGroupChat', 'getGroupChat', 'getGroupSaveSession', 'saveGroupChat', 'writeGroupChat'].includes(n.id?.name))
     .map(n => groupSource.slice(n.start, n.end)).join('\n');
-const names = ['startChatLoad', 'watchChatLoads', 'startChatOpen', 'setChatLoading', 'fetchGeneration', 'captureDispatchChat', 'ensureSwipes', 'syncMesToSwipe', 'installChat', 'chatSnapshot', 'captureChatSession', 'syncRemoteChat', 'getChat', 'getChatVersion', 'hasChatSaveConflict', 'ChatSaveDeadline', 'writeChatSnapshot', 'writeConditionalChat', 'saveChat', 'saveChatConditional', 'reloadCurrentChatUnsafe', 'renameGroupOrCharacterChat'];
+const names = ['startChatLoad', 'watchChatLoads', 'startChatOpen', 'setChatLoading', 'fetchGeneration', 'captureDispatchChat', 'ensureSwipes', 'syncMesToSwipe', 'installChat', 'chatSnapshot', 'captureChatSession', 'syncRemoteChat', 'getChat', 'getChatVersion', 'hasChatSaveConflict', 'GenerationRefusal', 'ChatSaveDeadline', 'writeChatSnapshot', 'writeConditionalChat', 'saveChat', 'saveChatConditional', 'reloadCurrentChatUnsafe', 'renameGroupOrCharacterChat'];
 const code = parse(source, { ecmaVersion: 'latest', sourceType: 'module' }).body.map(n => n.declaration ?? n)
     .filter(n => names.includes(n.id?.name)).map(n => source.slice(n.start, n.end)).join('\n');
 function tab(f, intercept = async (_url, result) => result, group = false) {
@@ -94,6 +95,7 @@ function tab(f, intercept = async (_url, result) => result, group = false) {
     const requests = [], warnings = [], downloads = [], errors = [];
     const draft = { id: 'send_textarea', value: '' };
     const scope = {
+        ...diagnostics,
         createChatDelta, serializeChatRows, finishBackground: noop, interruptedBackground: noop,
         sha256: text => createHash('sha256').update(text).digest('hex'), this_edit_mes_id: undefined, is_delete_mode: false,
         isGenerating: () => false, document: { querySelector: noop, getElementById: () => draft, querySelectorAll: () => [draft] },

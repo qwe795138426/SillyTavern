@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { recentRuntimeErrors, reportRuntimeError } from '../../public/scripts/runtime-errors.js';
 import assert from 'node:assert/strict';
 import { setImmediate as tick } from 'node:timers/promises';
 import { EventEmitter } from '../../public/lib/eventemitter.js';
@@ -215,4 +217,84 @@ test('disabling during startup or a call cannot revive stale work after re-enabl
     assert.deepEqual(f.sizes(), [0, 0]);
     assert.equal(f.counts.disposed, 2);
     await assert.rejects(host.api.resolve('format', 1), { code: 'MISSING' });
+});
+
+test('management distinguishes waiting, denial, revocation and mismatched versions without trusting exception properties', async () => {
+    const host = createExtensionServices();
+    host.api.register('third-party/Anima-Memory-System', { id: 'anima.status', version: 1, approval: 'status' }, () => identity);
+    host.api.register('private', { id: 'private', version: 1, required: { 'anima.status': 2 } }, () => identity);
+    const [{ key }, child] = host.diagnostics();
+    async function expectFailure(code, reason) {
+        await assert.rejects(host.manage(child.key, 'start'), error => {
+            assert.equal(error.code, code);
+            error.code = 'private';
+            assert.equal(host.failureReason(error), reason);
+            return true;
+        });
+    }
+    await expectFailure('DENIED', 'pending');
+    await host.manage(key, 'deny');
+    await expectFailure('DENIED', 'denied');
+    await host.manage(key, 'allow');
+    await expectFailure('VERSION', 'version');
+    await host.manage(key, 'revoke');
+    await expectFailure('DENIED', 'revoked');
+    assert.equal(host.failureReason({ get code() { throw Error('private'); } }), undefined);
+    host.close();
+});
+
+test('hosted bootstrap keeps inactive and pending silent; failures release scheduling and expose a safe correlated reason', async () => {
+    const source = readFileSync(new URL('../../public/scripts/extensions.js', import.meta.url), 'utf8');
+    const start = source.slice(source.indexOf('let hostingStarted'), source.indexOf('export function getExtensionServices'))
+        .replaceAll('await import(', 'await load(');
+    const owner = 'third-party/Anima-Memory-System';
+    async function run(mode) {
+        const serviceHost = createExtensionServices();
+        let releases = 0, connected = false;
+        const warnings = [];
+        const plugin = {
+            inspectStatusPilot: () => ({ connected, pending: mode === 'pending' ? 1 : 0 }),
+            setStatusPilot() {
+                if (mode === 'pending') return false;
+                if (mode === 'missing') return true;
+                if (mode === 'conflict') {
+                    serviceHost.api.register('private', { id: 'anima.status', version: 1 }, () => identity);
+                    return false;
+                }
+                serviceHost.api.register(owner, { id: 'anima.status', version: 1, approval: 'status' }, () => {
+                    if (mode === 'activation') throw { get message() { throw Error('private'); }, code: 'VERSION' };
+                    connected = true;
+                    return identity;
+                });
+                return true;
+            },
+        };
+        const env = {
+            serviceHost, reportRuntimeError, activeExtensions: new Set([owner]), extension_settings: { disabledExtensions: [] },
+            getContext: () => ({}), setExtensionServicesEnabled: async () => {}, toastr: { warning: text => warnings.push(text) },
+            fetch: async () => mode === 'http' ? new Response('private', { status: 403 }) : Response.json({ active: mode !== 'legacy' }),
+            load: async path => path.endsWith('index.js') ? (mode === 'version' ? {} : plugin) : {
+                createRuntimeScheduler: () => ({}), installBackgroundScheduling: () => () => releases++,
+            },
+        };
+        const bootstrap = new Function(...Object.keys(env), `${start}\nreturn startHostedStatus;`)(...Object.values(env));
+        const before = recentRuntimeErrors()[0];
+        await bootstrap();
+        await bootstrap();
+        if (['legacy', 'pending', 'active'].includes(mode)) {
+            assert.equal(recentRuntimeErrors()[0], before);
+            assert.deepEqual(warnings, []);
+        } else {
+            const [item] = recentRuntimeErrors();
+            assert.equal(item.reason, mode);
+            assert.equal(item.component, 'hosting');
+            assert.deepEqual(warnings, [item.text]);
+            assert.doesNotMatch(item.text, /private|VERSION|anima.status/);
+            if (mode === 'http') assert.equal(item.status, 403);
+        }
+        assert.equal(connected, mode === 'active');
+        assert.equal(releases, Number(['pending', 'missing', 'conflict', 'activation'].includes(mode)));
+        serviceHost.close();
+    }
+    for (const mode of ['legacy', 'pending', 'active', 'missing', 'version', 'conflict', 'activation', 'http']) await run(mode);
 });

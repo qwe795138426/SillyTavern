@@ -1,3 +1,5 @@
+import { apiEvidence, reportAnimaFailure } from '../public/scripts/extensions/third-party/Anima-Memory-System/scripts/api.js';
+import * as diagnostics from '../public/scripts/runtime-errors.js';
 // Isolated source copy only. node --test tests/background-effects.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -118,7 +120,7 @@ async function tab(f, opts = {}) {
     const prompts = [];
     const warnings = [], timers = [], rpc = [];
     const C = { masterSwitch: true, enabled: true, cloudSync: true, autoSummary: true, autoSummaryFloor: 3, autoSummarySilent: true, autoSummaryPrompt: true, ...opts };
-    const client = run({ chat: ctx.chat, chat_metadata: chatMetadata, characters: ctx.characters, this_chid: 0, selected_group: null,
+    const client = run({ ...diagnostics, chat: ctx.chat, chat_metadata: chatMetadata, characters: ctx.characters, this_chid: 0, selected_group: null,
         accountStorage: { getItem: () => opts.background }, isGenerating: () => false, effectInput, sha256, uuidv4: () => 'job', getChatVersion: () => loaded.version,
         hasChatSaveConflict: () => false, main_api: 'openai', getGeneratingApi: () => 'test', getGeneratingModel: () => 'mock',
         toastr: { info: noop, warning: text => warnings.push(text) }, setTimeout: fn => timers.push(fn), clearTimeout: noop, getRequestHeaders: () => headers,
@@ -158,7 +160,7 @@ async function tab(f, opts = {}) {
         assert.equal(params.quiet, true);
         return f.model(C.autoBackfill ? 'backfill' : C.autoBigSummary ? 'big' : 'small');
     };
-    const scope = { ...utils, context: ctx, window, SillyTavern, C, m, API_CONFIG, AK: 'mem', localStorage: { setItem: noop },
+    const scope = { ...utils, apiEvidence, reportAnimaFailure, context: ctx, window, SillyTavern, C, m, API_CONFIG, AK: 'mem', localStorage: { setItem: noop },
         $: () => ({ length: 0 }), saveSnapshot: noop, unesc: text => text, clearTimeout: noop, setTimeout: fn => fn(),
         document: { dispatchEvent: noop }, console: { debug: noop, log: noop, warn: noop, error: (...args) => f.errors.push(args) },
         getStatusSettings: () => ({ status_enabled: C.status !== false, update_management: { panel_enabled: C.panel } }),

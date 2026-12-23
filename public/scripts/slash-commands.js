@@ -72,6 +72,7 @@ import { hideChatMessageRange } from './chats.js';
 import { getContext, saveMetadataDebounced } from './extensions.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { findGroupMemberId, groups, is_group_generating, openGroupById, regenerateGroup, resetSelectedGroup, saveGroupChat, selected_group, getGroupMembers } from './group-chats.js';
+import { hasChatCompletionNotice } from './runtime-errors.js';
 import { chat_completion_sources, isCustomConnectionTransition, MINIMAX_ENDPOINT, oai_settings, POLLINATIONS_ENDPOINT, promptManager, SILICONFLOW_ENDPOINT, ZAI_ENDPOINT, getAdditionalParameters, setAdditionalParameters } from './openai.js';
 import { user_avatar } from './personas.js';
 import { addEphemeralStoppingString, chat_styles, context_presets, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
@@ -4660,6 +4661,7 @@ async function generateRawCallback(args, value) {
         const result = await generateRaw(params);
         return result;
     } catch (err) {
+        if (hasChatCompletionNotice(err)) return '';
         console.error('Error on /genraw generation', err);
         toastr.error(err.message, t`API Error`, { preventDuplicates: true });
     } finally {
@@ -4706,6 +4708,7 @@ async function generateCallback(args, value) {
         const result = await generateQuietPrompt(params);
         return result;
     } catch (err) {
+        if (hasChatCompletionNotice(err)) return '';
         console.error('Error on /gen generation', err);
         toastr.error(err.message, t`API Error`, { preventDuplicates: true });
     } finally {

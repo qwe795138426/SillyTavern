@@ -34,6 +34,7 @@ import {
     system_message_types,
     this_chid,
 } from '../script.js';
+import { reportRuntimeError } from './runtime-errors.js';
 import { getGroupNames, selected_group } from './group-chats.js';
 
 import {
@@ -3158,7 +3159,7 @@ export async function createGenerationParameters(settings, model, type, messages
  * @returns {Promise<unknown>}
  * @throws {Error}
  */
-async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, background = {}, assertTarget } = {}) {
+async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, background = {}, assertTarget, onChatFailure } = {}) {
     // Provide default abort signal
     if (!signal) {
         signal = new AbortController().signal;
@@ -3170,45 +3171,71 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ba
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data, { customProviderId });
 
     const generate_url = '/api/backends/chat-completions/generate';
-    const response = await fetchGeneration(generate_url, {
-        assertTarget,
-        method: 'POST',
-        body: JSON.stringify(generate_data),
-        headers: { ...getRequestHeaders(), ...background },
-        signal: signal,
-    });
+    const vertex = generate_data.chat_completion_source === chat_completion_sources.VERTEXAI;
+    let response, guardReason, preflight;
+    function isError(data) {
+        // Some other protocols use top-level message objects for normal stream events.
+        return data?.error || data?.quota_error || data?.type === 'error' || (vertex && (data?.message || data?.detail));
+    }
+    function failure(reason, cause = undefined) {
+        if (signal.aborted) return signal.reason;
+        const error = cause ?? new Error();
+        const refused = reason === 'maintenance' || reason === 'protocol';
+        const item = reportRuntimeError({
+            component: 'generation', stage: preflight ? 'check' : response ? 'response' : 'dispatch',
+            reason, outcome: preflight ? 'not_sent' : refused ? 'rejected' : 'unknown', response, vertex, chatCompletion: true, error,
+        });
+        const text = item?.text ?? t`API returned an error`;
+        if (cause === undefined) error.message = text;
+        try {
+            if (onChatFailure) onChatFailure(text);
+            else if (vertex && (item?.upstreamStatus ?? item?.status) === 429) toastr.warning(text, 'Vertex AI');
+            else toastr.error(text, 'Chat Completion API');
+        } catch { /* A detached view must not replace the request failure. */ }
+        return error;
+    }
+
+    const body = JSON.stringify(generate_data);
+    const headers = { ...getRequestHeaders(), ...background };
+    try {
+        response = await fetchGeneration(generate_url, {
+            assertTarget, method: 'POST', body, headers, signal,
+            handlesUnknownResult: true,
+            onGuardFailure(reason, check = false) {
+                guardReason = reason;
+                preflight = check;
+                return true;
+            },
+        });
+    } catch (error) {
+        // Save refusals and target/version checks throw outside the guard's fetch catch.
+        if (guardReason) failure(guardReason, error);
+        throw error;
+    }
 
     if (!response.ok) {
-        const rawError = await response.text();
-        const vertexStatus = response.headers.get('x-sillytavern-vertex-status');
-        if (vertexStatus === '429' || (generate_data.chat_completion_source === 'vertexai' && response.status === 429)) {
-            const retry = response.headers.get('retry-after');
-            const delay = /^\d+$/.test(retry) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000);
-            const hint = Number.isSafeInteger(delay) && delay > 0 ? '建议至少等待 ' + delay + ' 秒。' : '请稍后再试或检查项目配额。';
-            const message = 'Vertex AI 限流或配额不足（429）。' + hint + '已停止本次生成，未自动重发。';
-            toastr.warning(message, 'Vertex AI');
-            throw new Error(message);
-        }
-        if (vertexStatus && /^\d{3}$/.test(vertexStatus)) {
-            let data;
-            try { data = JSON.parse(rawError); } catch { /* The upstream may return a non-JSON error body. */ }
-            const detail = data?.message || getChatCompletionErrorMessage(data, response);
-            const message = t`Vertex AI returned HTTP ${vertexStatus} (${detail})`;
-            toastr.error(message, 'Chat Completion API');
-            throw new Error(message);
-        }
-        tryParseStreamingError(response, rawError);
-        throw new Error(`Got response status ${response.status}`);
+        const refusal = guardReason === 'maintenance' || guardReason === 'protocol';
+        throw failure(refusal ? guardReason : 'http');
     }
+    if (guardReason === 'unknown') throw failure('unknown');
     if (stream) {
-        return async function* streamData() {
+        return async function* () {
+            try {
+                yield* streamData();
+            } catch (error) {
+                failure(error instanceof SyntaxError ? 'format' : 'failed', error);
+                throw error;
+            }
+        };
+
+        async function* streamData() {
             let text = '';
             const swipes = [];
             const toolCalls = [];
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
             for await (const rawData of readEventSource(response.body, generate_data.chat_completion_source)) {
-                tryParseStreamingError(response, rawData);
                 const parsed = JSON.parse(rawData);
+                if (isError(parsed)) throw new Error('Chat completion stream error');
 
                 const index = parsed?.choices?.[0]?.index ?? parsed?.candidates?.[0]?.index;
                 if (index !== undefined && index !== 0) {
@@ -3224,18 +3251,17 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ba
 
                 yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
             }
-        };
-    } else {
-        const data = await response.json();
-
-        checkQuotaError(data);
-        checkModerationError(data);
-
-        if (data.error) {
-            const message = getChatCompletionErrorMessage(data, response);
-            toastr.error(message, t`API returned an error`);
-            throw new Error(message);
         }
+    } else {
+        let data;
+        try {
+            data = await response.json();
+        } catch (error) {
+            failure(error instanceof SyntaxError ? 'format' : 'network', error);
+            throw error;
+        }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw failure('format');
+        if (isError(data)) throw failure('failed');
 
         if (type !== 'quiet') {
             const logprobs = parseChatCompletionLogprobs(data);
@@ -6331,12 +6357,13 @@ async function testApiConnection() {
         return;
     }
 
+    let failure;
     try {
-        const reply = await sendOpenAIRequest('quiet', [{ 'role': 'user', 'content': 'Hi' }], new AbortController().signal);
+        const reply = await sendOpenAIRequest('quiet', [{ 'role': 'user', 'content': 'Hi' }], new AbortController().signal, { onChatFailure: text => { failure = text; } });
         console.log(reply);
         toastr.success(t`API connection successful!`);
     } catch (err) {
-        toastr.error(t`Could not get a reply from API. Check your connection settings / API key and try again.`);
+        toastr.error(failure ?? t`Could not get a reply from API. Check your connection settings / API key and try again.`);
     }
 }
 

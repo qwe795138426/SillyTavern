@@ -240,6 +240,7 @@ import { initLocales, t } from './scripts/i18n.js';
 import { initTaskPanel } from './scripts/task-panel.js';
 import { pageBus, runtimeEvents } from './scripts/util/runtime-bus.js';
 import { installGenerationGuard } from './scripts/util/generation-guard.js';
+import { reportRuntimeError } from './scripts/runtime-errors.js';
 import { beginBackground, backgroundPending, cancelBackground, captureBackgroundTurn, finishBackground, initBackgroundGeneration, interruptedBackground } from './scripts/background-generation.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
@@ -716,9 +717,16 @@ $.ajaxPrefilter((options, originalOptions, xhr) => {
 
 /**
  * Pings the STserver to check if it is reachable.
+ * @param {boolean} checkGeneration Check the generation protocol
+ * @param {boolean} writing Check before a save
+ * @param {(reason: string, preflight: boolean) => boolean} [handled] Per-request guard notice owner
  * @returns {Promise<boolean>} True if the server is reachable, false otherwise.
  */
-export async function pingServer(checkGeneration = false, writing = false) {
+export async function pingServer(checkGeneration = false, writing = false, handled = undefined) {
+    function warn(reason, text) {
+        try { if (handled?.(reason, true)) return; } catch { /* Retain the original guard notice. */ }
+        generationNotice(text);
+    }
     try {
         const result = await fetch('api/ping', {
             method: 'POST',
@@ -727,31 +735,39 @@ export async function pingServer(checkGeneration = false, writing = false) {
             headers: getRequestHeaders({ omitContentType: true }),
         });
 
+        // A successful maintenance ping still allows an in-flight save.
+        if (checkGeneration && writing && !result.ok) {
+            if (result.headers.get('X-ST-Generation-State') === 'maintenance') warn('maintenance', '服务器维护中，请等待维护解除。');
+            else warn('unknown', '无法确认服务器状态，已暂停发送。');
+            return false;
+        }
         if (checkGeneration && !writing && result.headers.get('X-ST-Generation-State') === 'maintenance') {
-            generationNotice('服务器维护中，已暂停新生成。请等待维护解除，在途请求仍可保存。');
+            warn('maintenance', '服务器维护中，已暂停新生成。请等待维护解除，在途请求仍可保存。');
             return false;
         }
         if (checkGeneration && (!generationProtocol || result.headers.get('X-ST-Generation-Protocol') !== generationProtocol)) {
-            generationNotice('页面与服务器版本不兼容。请保留草稿并刷新页面，核对在途请求后再发送。');
+            warn('protocol', '页面与服务器版本不兼容。请保留草稿并刷新页面，核对在途请求后再发送。');
             return false;
         }
-        if (!result.ok && checkGeneration) generationNotice('无法确认服务器状态，已暂停发送。');
+        if (!result.ok && checkGeneration) warn('failed', '无法确认服务器状态，已暂停发送。');
         return result.ok;
-    } catch (error) {
-        if (checkGeneration) generationNotice('无法连接服务器，已暂停发送。');
-        console.error('Error pinging server', error);
+    } catch {
+        if (checkGeneration) warn('network', '无法连接服务器，已暂停发送。');
+        else console.error('Error pinging server');
         return false;
     }
 }
 
 function generationNotice(message, draft = '') {
-    const text = draft || document.getElementById('send_textarea')?.value;
-    const options = { timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: !text };
-    if (text) {
-        message += ' 点击此提示下载本次输入的文本副本。';
-        options.onclick = () => download(text, 'draft.txt', 'text/plain');
-    }
-    toastr.warning(message, undefined, options);
+    try {
+        const text = draft || document.getElementById('send_textarea')?.value;
+        const options = { timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: !text };
+        if (text) {
+            message += ' 点击此提示下载本次输入的文本副本。';
+            options.onclick = () => download(text, 'draft.txt', 'text/plain');
+        }
+        toastr.warning(message, undefined, options);
+    } catch { /* A detached toast must not replace the generation error. */ }
 }
 
 function unknownGeneration() {
@@ -782,7 +798,7 @@ export async function fetchGeneration(url, options) {
             if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
         };
         options = { ...options, beforeGeneration };
-        if (session.loading) throw { error: { message: '未发送生成请求：群聊尚未加载成功。请保留草稿并重新打开聊天核对。' } };
+        if (session.loading) throw GenerationRefusal.create('未发送生成请求：群聊尚未加载成功。请保留草稿并重新打开聊天核对。');
         if (session.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
         if (session.pending) await beforeGeneration();
     }
@@ -797,11 +813,19 @@ export async function fetchGeneration(url, options) {
         // A maintenance refusal before dispatch carries no result marker.
         if (turn && (response.status === 502 || response.headers.get('X-ST-Generation-Result') === 'unknown')) {
             unknownTurns.add(turn);
-            if (response.status < 500 || response.status === 503) unknownGeneration();
+            if (response.status < 500 || response.status === 503) {
+                let handled = false;
+                try { handled = (!response.ok || options.handlesUnknownResult) && options.onGuardFailure?.('unknown') === true; } catch { /* Keep the guard notice. */ }
+                if (!handled) unknownGeneration();
+            }
         }
         return response;
     } catch (error) {
-        if (turn && (error?.name === 'TypeError' || error?.name === 'TimeoutError')) unknownTurns.add(turn);
+        if (turn) {
+            try {
+                if (error?.name === 'TypeError' || error?.name === 'TimeoutError') unknownTurns.add(turn);
+            } catch { /* Opaque rejection: preserve the original exception. */ }
+        }
         throw error;
     }
 }
@@ -816,7 +840,7 @@ async function firstLoadInit() {
             generationProtocol = tokenData.generationProtocol;
             generationClockOffset = tokenData.serverTime - Date.now();
         }
-        installGenerationGuard({ check: writing => pingServer(true, writing), notice: generationNotice, unknown: unknownGeneration });
+        installGenerationGuard({ check: (writing, handled) => pingServer(true, writing, handled), notice: generationNotice, unknown: unknownGeneration });
     } catch {
         toastr.error(t`Couldn't get CSRF token. Please refresh the page.`, t`Error`, { timeOut: 0, extendedTimeOut: 0, preventDuplicates: true });
         throw new Error('Initialization failed');
@@ -4313,9 +4337,12 @@ class StreamingProcessor {
         } catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
-                console.error(err);
                 this.interrupted = true;
-                unknownGeneration();
+                if (this.chatFailure) generationNotice(this.chatFailure);
+                else {
+                    console.error(err);
+                    unknownGeneration();
+                }
                 await this.onErrorStreaming();
                 this.onInterrupted?.();
             }
@@ -4715,6 +4742,32 @@ class GenerationTargetError extends Error {
     name = 'GenerationTargetError';
 }
 
+// Keep the historical thrown shape, but never trust a provider body with the same fields.
+class GenerationRefusal {
+    static notices = new WeakMap();
+
+    static create(message, code = undefined) {
+        const error = { error: { message } };
+        if (code !== undefined) error.code = code;
+        this.notices.set(error, { message, save: code === 'save_wait_timeout' || code === 'save_result_unknown' });
+        return error;
+    }
+}
+
+function generationFailureFlags(error) {
+    try {
+        return {
+            target: error instanceof GenerationTargetError,
+            save: error instanceof GenerationSaveError,
+            unknown: error instanceof Error && error.generationUnknown === true,
+            network: error instanceof TypeError,
+        };
+    } catch {
+        // Even instanceof can throw for a revoked proxy.
+        return {};
+    }
+}
+
 function captureDispatchChat() {
     // Capture BEFORE async prompt hooks, not when the adapter finally calls fetch.
     // Only this load's acknowledged metadata saves may advance the pinned version.
@@ -4756,7 +4809,7 @@ function captureDispatchChat() {
     const last = chat.at(-1);
     let version = getChatVersion();
     function reject(reason) {
-        throw { error: { message: '未发送生成请求：' + reason + '。请保留草稿并重新打开聊天核对。' } };
+        throw GenerationRefusal.create('未发送生成请求：' + reason + '。请保留草稿并重新打开聊天核对。');
     }
     function check(headers = undefined, strict = false) {
         const next = getChatVersion();
@@ -5079,8 +5132,12 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             box.dispatchEvent(new Event('input', { bubbles: true }));
         }
         const reason = error.cause?.code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入' : error.cause?.code === 'save_result_unknown' ? '消息已提交，保存结果未知' : '消息保存失败或回执未知';
-        generationNotice(ownsInput() ? `${reason}，未请求模型。请保留草稿，重新打开聊天核对，勿重复发送。`
-            : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。', textareaText);
+        if (!(error instanceof UserMessageSaveError && error.saveNotified)) {
+            // The group wrapper must not repeat a draft notice even if the toast fails.
+            if (error instanceof UserMessageSaveError) error.saveNotified = true;
+            generationNotice(ownsInput() ? `${reason}，未请求模型。请保留草稿，重新打开聊天核对，勿重复发送。`
+                : '聊天已切换，未请求模型。请核对原聊天中的消息，勿重复发送。', textareaText);
+        }
         unblockGeneration(type);
         showSwipeButtons();
         throw error;
@@ -5128,7 +5185,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         if (groupSave?.saveUnknown) throw ChatSaveDeadline.refusal('save_result_unknown');
         if (groupSave?.saveFailure !== groupFailure) throw ChatSaveDeadline.refusal(groupSave.saveFailure.code);
         if (groupSave?.pending) throw ChatSaveDeadline.refusal('save_wait_timeout');
-        if (single && hasUnconfirmedGeneration()) throw { error: { message: '未发送生成请求：上一轮回执未知，请重新打开聊天核对，勿重复发送。' } };
+        if (single && hasUnconfirmedGeneration()) throw GenerationRefusal.create('未发送生成请求：上一轮回执未知，请重新打开聊天核对，勿重复发送。');
         if (single) checkChat(headers);
     }
     function dispatchHeaders() {
@@ -6009,7 +6066,13 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
     let background;
     let receivedResponse = false;
+    let modelResponse, responseReason, guardReason, chatFailure;
+    let preflightFailed = false;
     let ownerProcessor;
+    function onChatFailure(text) {
+        chatFailure = text;
+        if (ownerProcessor) ownerProcessor.chatFailure = text;
+    }
 
     /**
      * Saves itemized prompt bits and calls streaming or non-streaming generation API.
@@ -6091,7 +6154,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 processor.backgroundId = background.id;
                 processor.onInterrupted = () => interruptedBackground(background.id);
             }
-            processor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch });
+            processor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch, onChatFailure });
             receivedResponse = true;
             assertTarget();
             if (streamingProcessor !== processor) return;
@@ -6163,18 +6226,31 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             }
         } else {
             background = beginBackground(type, depth, jsonSchema, generationController.signal, backgroundTurn);
-            const data = await sendGenerationRequest(type, generate_data, { jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch });
+            const data = await sendGenerationRequest(type, generate_data, {
+                jsonSchema, background: { ...headers, ...background?.headers }, assertTarget: assertDispatch, onChatFailure,
+                onResponse: response => {
+                    responseReason = response.ok ? 'format' : 'http';
+                    modelResponse = response;
+                },
+                onGuardFailure: (reason, preflight = false) => {
+                    if (generationController !== abortController || generationController.signal.aborted) return false;
+                    preflightFailed = preflight;
+                    guardReason = reason;
+                    return true;
+                },
+            });
             receivedResponse = true;
             return data;
         }
     }
 
     return finishGenerating().then(onSuccess, onError).catch(error => {
-        if (error instanceof GenerationSaveError) {
+        const flags = generationFailureFlags(error);
+        if (flags.save) {
             if (ownerProcessor && streamingProcessor === ownerProcessor) streamingProcessor = null;
             if (generationController === abortController && !streamingProcessor) unblockGeneration(type);
         }
-        if (error instanceof GenerationTargetError) {
+        if (flags.target) {
             // Leave a paid job with its original server-side owner. Never
             // re-submit it, or detach a different generation from the new chat.
             if (background) {
@@ -6262,11 +6338,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             if (type !== 'quiet' && chat.length) unknownTurns.add(chat.at(-1));
             unblockGeneration(type);
 
-            if (data?.response) {
-                toastr.error(data.response, t`API Error`, { preventDuplicates: true });
-            }
-            if (textareaText) generationNotice('生成结果未知，请先核对聊天和费用，勿重复发送。', textareaText);
-            else unknownGeneration();
+            notifyFailure('failed');
             throw new Error(data?.response);
         }
 
@@ -6379,32 +6451,42 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         return Object.defineProperty(new String(getMessage), 'messageChunk', { value: messageChunk });
     }
 
+    function notifyFailure(reason) {
+        const refused = guardReason === 'maintenance' || guardReason === 'protocol';
+        const item = reportRuntimeError({
+            component: 'generation', stage: modelResponse ? 'response' : guardReason && !preflightFailed ? 'dispatch' : 'check',
+            reason: refused ? guardReason : reason, response: modelResponse,
+            outcome: preflightFailed ? 'not_sent' : refused ? 'rejected' : modelResponse || guardReason ? 'unknown' : 'unconfirmed',
+        });
+        generationNotice(item?.text ?? '生成未正常完成，请先核对已保存的消息和用量。', textareaText);
+    }
+
     /**
      * Exception handler for finishGenerating
      * @param {Error|object} exception Error or response JSON
      * @throws {Error|object} Re-throws the exception
      */
     function onError(exception) {
-        if (exception instanceof GenerationTargetError || exception instanceof GenerationSaveError) throw exception;
-        if (exception?.generationUnknown && type !== 'quiet' && ownsInput() && chat.length) unknownTurns.add(chat.at(-1));
+        const flags = responseReason === 'http' ? {} : generationFailureFlags(exception);
+        if (flags.target || flags.save) throw exception;
+        if (flags.unknown && type !== 'quiet' && ownsInput() && chat.length) unknownTurns.add(chat.at(-1));
         if (ownerProcessor?.interrupted) {
             if (ownsInput() && chat.length) unknownTurns.add(chat.at(-1));
             throw exception; // onErrorStreaming already released the UI
         }
         if (background && (generationController !== abortController || (ownerProcessor && streamingProcessor !== ownerProcessor))) throw exception;
-        const refused = exception?.code === 'save_wait_timeout' || exception?.code === 'save_result_unknown';
-        if (refused) {
-            if (background) finishBackground(background.id);
-            generationNotice(exception.error?.message ?? exception.message, textareaText);
-        } else if (textareaText) generationNotice('生成未正常完成，请先核对已保存的消息和用量。', textareaText);
-        if (background && exception?.name === 'TypeError') interruptedBackground(background.id);
-        // if the response JSON was thrown (novel|textgenerationwebui|kobold), show the error message
-        if (!refused && typeof exception?.error?.message === 'string') {
-            toastr.error(exception.error.message, t`Text generation error`, { timeOut: 10000, extendedTimeOut: 20000 });
+        const refusal = GenerationRefusal.notices.get(exception);
+        if (refusal) {
+            if (background && refusal.save) finishBackground(background.id);
+            generationNotice(refusal.message, textareaText);
+        } else if (!generationController.signal.aborted && !ownerProcessor?.abortController.signal.aborted && (chatFailure || modelResponse || guardReason || textareaText)) {
+            if (chatFailure) generationNotice(chatFailure, textareaText);
+            else notifyFailure(responseReason ?? guardReason ?? 'failed');
+        } else if (textareaText) {
+            generationNotice('生成已停止，请核对已保存的消息和用量。', textareaText);
         }
-
+        if (background && flags.network) interruptedBackground(background.id);
         unblockGeneration(type);
-        console.log(exception);
         streamingProcessor = null;
         throw exception;
     }
@@ -6705,21 +6787,33 @@ class GenerationSaveError extends Error {
 // A failed ACK may still mean the write committed. Preserve the original row
 // for recovery, but do not retry it or let automation advance this load.
 export async function saveGenerationResult(message) {
-    let cause;
+    let cause, detail, downloadable = false;
+    const onSaveNotice = (text, options) => {
+        // Keep the JSONL recovery action when available. Otherwise include
+        // the precise save diagnosis in the downloadable result notice.
+        downloadable = Boolean(options?.onclick);
+        detail = text;
+        return !downloadable;
+    };
     try {
-        if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true }) !== false && (!message || chat.includes(message))) return;
+        if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true, onSaveNotice }) !== false && (!message || chat.includes(message))) return;
     } catch (error) {
         cause = error;
     }
     if (message) unconfirmedMessages.add(message);
-    const result = JSON.stringify(message ?? { mes: document.getElementById('send_textarea')?.value });
+    const failure = new GenerationSaveError('Generation save was not confirmed', { cause });
+    failure.saveNotified = true;
+    if (downloadable) throw failure;
     const label = message?.extra?.tool_invocations ? '工具结果' : '回复';
     const reason = cause?.code === 'save_wait_timeout' ? '等待保存超时，本次尚未写入' : cause?.code === 'save_result_unknown' ? '保存结果未知' : '保存未确认';
-    toastr.warning(`${label}${reason}，已停止后续生成。点击下载本地结果，重新打开聊天核对，勿重复发送或执行工具。`, undefined, {
-        timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: false,
-        onclick: () => download(result, 'generation-result.json', 'application/json'),
-    });
-    throw new GenerationSaveError('Generation save was not confirmed', { cause });
+    try {
+        const result = JSON.stringify(message ?? { mes: document.getElementById('send_textarea')?.value });
+        toastr.warning(`${detail ?? label + reason}，已停止后续生成。点击下载本地结果，重新打开聊天核对，勿重复发送或执行工具。`, undefined, {
+            timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: false,
+            onclick: () => download(result, 'generation-result.json', 'application/json'),
+        });
+    } catch { /* Preserve the save error when the page is unloading. */ }
+    throw failure;
 }
 
 class UserMessageSaveError extends Error {
@@ -6730,14 +6824,17 @@ class UserMessageSaveError extends Error {
 }
 
 async function saveUserMessage(message) {
+    let cause, notified = false;
+    const onSaveNotice = () => { notified = true; };
     try {
-        if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true }) !== false && chat.includes(message)) return;
+        if (await saveChatConditional({ beforeGeneration: true, throwOnFailure: true, onSaveNotice }) !== false && chat.includes(message)) return;
     } catch (error) {
-        unconfirmedMessages.add(message);
-        throw new UserMessageSaveError(error);
+        cause = error;
     }
     unconfirmedMessages.add(message);
-    throw new UserMessageSaveError();
+    const failure = new UserMessageSaveError(cause);
+    failure.saveNotified = notified;
+    throw failure;
 }
 
 /**
@@ -6991,6 +7088,9 @@ function setInContextMessages(msgInContextCount, type) {
 
 /**
  * @typedef {object} AdditionalRequestOptions
+ * @property {(reason: string, preflight?: boolean) => boolean} [onGuardFailure] Accept responsibility for the guard notice
+ * @property {(text: string) => void} [onChatFailure] Own the Chat Completion notice for this turn
+ * @property {(response: Response) => void} [onResponse] Capture this turn's non-streaming response before parsing
  * @property {Record<string, string>} [background] Headers for a recoverable chat turn
  * @property {(headers: Record<string, string>) => void} [assertTarget] Synchronous check immediately before model dispatch
  * @property {JsonSchema} [jsonSchema]
@@ -7014,6 +7114,7 @@ export async function sendGenerationRequest(type, data, options = {}) {
     }
 
     const response = await fetchGeneration(getGenerateUrl(main_api), {
+        onGuardFailure: options.onGuardFailure,
         assertTarget: options.assertTarget,
         method: 'POST',
         headers: { ...getRequestHeaders(), ...options.background },
@@ -7022,6 +7123,7 @@ export async function sendGenerationRequest(type, data, options = {}) {
         signal: abortController.signal,
     });
 
+    try { options.onResponse?.(response); } catch { /* Diagnostics must not affect parsing or rejection. */ }
     if (!response.ok) {
         throw await response.json();
     }
@@ -8311,6 +8413,40 @@ export class ChatSaveDeadline {
         return selected_group ? getGroupSaveSession() : loadedChat;
     }
 
+    send(url, init) {
+        // The guard registers synchronously, then calls back immediately before
+        // the actual POST. Without a guard, fetch itself starts the transport.
+        let checking = false;
+        const onSaveCheck = () => {
+            checking = true;
+            return () => {
+                if (this.failure) throw this.failure;
+                this.started = true;
+            };
+        };
+        const result = fetch(url, { ...init, onSaveCheck, onGuardFailure: this.onGuardFailure });
+        if (!checking) this.started = true;
+        return result;
+    }
+
+    // Only the guard's check for this request can mark its compatibility
+    // response as local. Never infer that from a 409 or a response body.
+    onGuardFailure = (reason, preflight) => {
+        if (!preflight) return false;
+        this.started = false;
+        this.blocked = reportRuntimeError({ component: 'save', stage: 'check', reason, outcome: 'not_sent' })?.text ?? '无法确认服务器状态，已暂停发送。';
+        return true;
+    };
+
+    notify(level, text, title = undefined, options = undefined) {
+        if (this.notified) return;
+        this.notified = true;
+        try {
+            if (this.onSaveNotice?.(text, options) === true) return;
+            return toastr[level](text, title, options);
+        } catch { /* Losing the notification must not change the save result. */ }
+    }
+
     // Both chat routes can fail AFTER replacing the file (e.g. checkpoint
     // or backup). Only known pre-write rejections end our uncertainty. An
     // error payload, even one that looks like a conflict, isn't a receipt.
@@ -8323,7 +8459,7 @@ export class ChatSaveDeadline {
 
     static refusal(code) {
         const reason = code === 'save_wait_timeout' ? '等待保存超时' : '保存结果未知';
-        return { code, error: { message: `未发送生成请求：${reason}。请保留草稿并核对聊天，勿重复发送。` } };
+        return GenerationRefusal.create(`未发送生成请求：${reason}。请保留草稿并核对聊天，勿重复发送。`, code);
     }
 
     constructor(session) {
@@ -8351,8 +8487,13 @@ export class ChatSaveDeadline {
         try {
             const result = await Promise.race([write(), this.timeout]);
             if (!this.failure) return result;
-            if (throwOnFailure) throw this.failure;
-            toastr.warning(this.failure.message + ' 请保留本地编辑，重新打开聊天核对，勿重复提交。', undefined,
+            if (throwOnFailure) {
+                // The caller now owns recovery (draft or result download).
+                // A late writer still updates the lock and diagnostic, not the toast.
+                this.notified = true;
+                throw this.failure;
+            }
+            this.notify('warning', this.failure.message + ' 请保留本地编辑，重新打开聊天核对，勿重复提交。', undefined,
                 { preventDuplicates: true, timeOut: 0, extendedTimeOut: 0, closeButton: true });
             return false;
         } finally {
@@ -8388,7 +8529,7 @@ export async function saveChat(options = {}) {
 async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, force = false, chatData = undefined, signal = undefined, newChat = false }) {
     if (chatLoadFailed || areChatSavesPaused || (isChatLoading && !Array.isArray(chatData))) return false;
     if (selected_group) {
-        toastr.error(t`Operation was aborted to prevent data corruption.`, t`saveChat called for a group chat`);
+        deadline.notify('error', t`Operation was aborted to prevent data corruption.`, t`saveChat called for a group chat`);
         throw new Error('saveChat called for a group chat');
     }
 
@@ -8450,24 +8591,33 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
 
     const backgroundId = trimmedChat.at(-1)?.extra?.background_id;
     const version = chatName ? 'new' : session.version;
-    const warnConflict = (uncertain = false) => {
+    let result, failure;
+    const report = (reason, outcome) => {
+        failure ??= reportRuntimeError({ component: 'save', stage: 'save', reason, outcome, response: result });
+        return failure?.text ?? '聊天保存未确认';
+    };
+    const warnLocal = (uncertain = false) => {
         if (uncertain && session.saveNotice?.[0]?.isConnected) return false;
-        if (!chatName && !uncertain) session.conflict = true;
+        // A blocked load keeps the original diagnosis, including the recovery
+        // action. A later local edit is not another server rejection.
+        const previous = chatName ? undefined : session.blockedSave;
+        if (!chatName && !uncertain && !deadline.blocked && !previous) session.conflict = true;
         const onclick = () => {
             const rows = !chatName && sameChat()
                 ? [{ ...chatHeader, chat_metadata }, ...chat] : [chatHeader, ...trimmedChat];
             download(rows.map(row => JSON.stringify(row)).join('\n'), `${fileName} - local.jsonl`, 'application/jsonl');
         };
         const text = uncertain
-            ? `聊天「${fileName}」的回复保存回执丢失，正在核对，已暂停写入。点击下载本地 JSONL 副本，或从历史列表重新打开核对。`
-            : `聊天「${fileName}」已变化，保存被拒绝。点击此提示下载本地 JSONL 副本，再重新打开聊天核对或导入副本。`;
-        const notice = toastr.warning(text, undefined,
+            ? `${report('storage', 'unconfirmed')}。已暂停写入。点击下载本地 JSONL 副本，或从历史列表重新打开核对。`
+            : previous ?? `${deadline.blocked ?? report('conflict', 'rejected')}。点击此提示下载本地 JSONL 副本，再重新打开聊天核对或导入副本。`;
+        if (!chatName && !uncertain) session.blockedSave = text;
+        const notice = deadline.notify('warning', text, undefined,
             { onclick, escapeHtml: true, timeOut: 0, extendedTimeOut: 0, closeButton: true, preventDuplicates: true });
         if (uncertain) session.saveNotice = notice;
         return false;
     };
-    if (!chatName && session.interruptedSave) return warnConflict(true);
-    if (!chatName && session.conflict) return warnConflict();
+    if (!chatName && session.interruptedSave) return warnLocal(true);
+    if (!chatName && (session.blockedSave || session.conflict)) return warnLocal();
     let release, finalSave;
     if (!chatName) session.pending = new Promise(resolve => { release = resolve; });
     try {
@@ -8507,8 +8657,8 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
         finalSave = candidate;
         if (finalSave) session.pendingBackgroundId = backgroundId;
         const requestTimeout = AbortSignal.timeout(45000);
-        deadline.started = true;
-        const result = await fetch('/api/chats/save', { ...saveChatRequest, signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout });
+        result = await deadline.send('/api/chats/save', { ...saveChatRequest, signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout });
+        if (deadline.blocked) return warnLocal();
         if (!result.ok && !deadline.rejected(result.status)) throw new Error(`Unconfirmed chat save: HTTP ${result.status}`);
         const data = await result.json();
         if (result.ok) {
@@ -8535,21 +8685,24 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
             return await reloadAfterChatLoadError(new Error('A new chat would replace an existing chat file'));
         }
         if (result.status === 409 || ['integrity', 'background_conflict', 'background_saved', 'version_conflict'].includes(data?.error)) {
-            return warnConflict();
+            return warnLocal();
         }
-        throw new Error(result.statusText);
+        throw new Error('Chat save rejected');
     } catch (error) {
-        console.error(error);
+        if (deadline.failure && error === deadline.failure) return false;
         if (deadline.started) deadline.fail('save_result_unknown');
         if (!chatName && !sameChat()) return false;
+        if (result?.status === 409) return warnLocal();
+        const reason = result ? result.ok ? 'format' : 'http' : deadline.started ? 'network' : 'storage';
+        report(reason, deadline.started ? 'unconfirmed' : result ? 'rejected' : 'failed');
         if (!chatName && backgroundId) {
             const ticket = interruptedBackground(backgroundId, finalSave);
             if (ticket) {
                 session.interruptedSave = ticket;
-                return warnConflict(true);
+                return warnLocal(true);
             }
         }
-        toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Chat could not be saved`);
+        deadline.notify('error', failure?.text ?? t`Check the server connection and reload the page to prevent data loss.`, t`Chat could not be saved`);
         return false;
     } finally {
         if (release) {
@@ -8722,7 +8875,7 @@ export function getChatVersion(avatar = characters[this_chid]?.avatar, fileName 
 }
 
 export function hasChatSaveConflict() {
-    return Boolean(getChatVersion() && (loadedChat.conflict || loadedChat.interruptedSave || loadedChat.saveUnknown));
+    return Boolean(getChatVersion() && (loadedChat.conflict || loadedChat.blockedSave || loadedChat.interruptedSave || loadedChat.saveUnknown));
 }
 
 function chatSnapshot(messages, metadata) {
@@ -8805,7 +8958,7 @@ export async function syncRemoteChat(version, current, job = undefined) {
             && chatSnapshot(data.slice(1), metadata) === save.baseline;
     };
     const canApply = (data = undefined) => {
-        if (!current() || session.conflict || (session.saveUnknown && !save) || session.notice === version) return false;
+        if (!current() || session.conflict || session.blockedSave || (session.saveUnknown && !save) || session.notice === version) return false;
         const last = chat.at(-1);
         const owned = draft && draft.message === last && draft.id === last.extra?.background_draft && draft.version === session.version
             && job?.state === 'saved' && job.id === draft.id && job.count === chat.length - 1
@@ -10761,8 +10914,17 @@ export async function saveMetadata({ throwOnFailure = false } = {}) {
     return await saveChatConditional({ throwOnFailure });
 }
 
-export async function saveChatConditional({ beforeGeneration = false, throwOnFailure = false, newChat = false } = {}) {
+/**
+ * @param {object} [options] Save options
+ * @param {boolean} [options.beforeGeneration] Require an unchanged chat snapshot
+ * @param {boolean} [options.throwOnFailure] Propagate deadline failures
+ * @param {boolean} [options.newChat] Require a new destination
+ * @param {(text: string, options?: object) => boolean|void} [options.onSaveNotice] Return true to own the save notice
+ * @returns {Promise<void|false>} False if the save was not confirmed
+ */
+export async function saveChatConditional({ beforeGeneration = false, throwOnFailure = false, newChat = false, onSaveNotice = undefined } = {}) {
     const deadline = new ChatSaveDeadline(ChatSaveDeadline.current());
+    deadline.onSaveNotice = onSaveNotice;
     return deadline.observe(() => writeConditionalChat(deadline, beforeGeneration, newChat), throwOnFailure);
 }
 

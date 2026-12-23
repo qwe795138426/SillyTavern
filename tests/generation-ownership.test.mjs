@@ -1,3 +1,5 @@
+import * as diagnostics from '../public/scripts/runtime-errors.js';
+import { apiEvidence, reportAnimaFailure } from '../public/scripts/extensions/third-party/Anima-Memory-System/scripts/api.js';
 // Synthetic page: only these two extension sources are read. No app bootstrap,
 // extension discovery, service registration, HTTP server or external requests.
 import test from 'node:test';
@@ -20,7 +22,7 @@ function extract(path, names) {
         return source.slice(node.start, node.end);
     }).join('\n');
 }
-const core = extract('script.js', ['captureDispatchChat', 'getChatVersion', 'chatSnapshot', 'captureChatSession', 'hasChatSaveConflict', 'hasUnconfirmedGeneration', 'ChatSaveDeadline']);
+const core = extract('script.js', ['captureDispatchChat', 'getChatVersion', 'chatSnapshot', 'captureChatSession', 'hasChatSaveConflict', 'hasUnconfirmedGeneration', 'GenerationRefusal', 'ChatSaveDeadline']);
 const bg = read('scripts/background-generation.js').replace(/^import .*;$/gm, '').replace(/^export /gm, '');
 const status = extract(third + 'Anima-Memory-System/scripts/status_logic.js', ['triggerStatusUpdate', 'saveStatusToMessage']);
 const web = extract(third + 'Extension-WebSearch/index.js', ['onWebSearchPrompt', 'visitLinksAndAttachToMessage']);
@@ -78,7 +80,7 @@ function page(chat) {
     };
     ack();
     const ctx = { chat, chatId: 'test', characterId: 0, saveChat: ack };
-    const env = { chat, chat_metadata, loadedChat, selected_group: null, chatLoadGeneration: 1, this_chid: 0,
+    const env = { ...diagnostics, apiEvidence, reportAnimaFailure, chat, chat_metadata, loadedChat, selected_group: null, chatLoadGeneration: 1, this_chid: 0,
         unknownTurns: new WeakSet(), unconfirmedMessages: new WeakSet(),
         characters: [{ avatar: 'A.png', chat: 'test' }], sha256, effectInput, saveChat: ack,
         setTimeout: () => 1, clearTimeout: noop, isGenerating: () => false, getRequestHeaders: () => ({}),

@@ -1,3 +1,4 @@
+import { reportTaskFailure, reportRuntimeError, recentRuntimeErrors, subscribeRuntimeErrors } from './runtime-errors.js';
 import { subscribeBackgroundPolling } from './util/background-polling.js';
 
 const operations = {
@@ -143,6 +144,17 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     const reload = button('刷新', () => refresh());
     controls.append(element('h3', '任务管理'), reload, previous, index, next, button('关闭', () => dialog.close()));
     body.append(controls, element('small', '每个聊天仅显示最近的生成与插件记录。取消无法保证停止供应商计费。试点计时含排队，次数按开始回执统计。同进程 CPU 和内存无法精确分摊。'), notice, list);
+    const errors = element('details');
+    const summary = element('summary', '本页错误（最近 32 条）');
+    summary.setAttribute('data-i18n', summary.textContent);
+    const records = element('div');
+    const showErrors = () => {
+        records.replaceChildren(...recentRuntimeErrors().map(item => element('p', `${new Date(item.time).toLocaleTimeString()} · ${item.text} ×${item.count}`)));
+    };
+    errors.append(summary, records);
+    errors.addEventListener('toggle', showErrors);
+    dialog.addEventListener('close', subscribeRuntimeErrors(showErrors), { once: true });
+    body.append(errors);
     const requests = element('details');
     const log = element('pre');
     log.style.whiteSpace = 'pre-wrap';
@@ -175,12 +187,21 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
         },
     });
     async function request(data, signal) {
-        const response = await fetch('/api/background-generation/tasks', {
-            method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(data), cache: 'no-store',
-            signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-        });
-        if (!response.ok) throw new Error('Task request failed');
-        return response.json();
+        let response;
+        try {
+            response = await fetch('/api/background-generation/tasks', {
+                method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(data), cache: 'no-store',
+                signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+            });
+            if (!response.ok) throw new Error('Task request failed');
+            const result = await response.json();
+            if (data.action === 'list' && !Array.isArray(result?.tasks)) throw Error('Invalid task list');
+            if ((data.action === 'cancel' && result?.state !== 'cancelled') || (data.action === 'review' && result?.state !== 'reviewed')) throw Error('Invalid task acknowledgement');
+            return result;
+        } catch (error) {
+            if (!signal.aborted) reportTaskFailure({ stage: data.action, response, error });
+            throw error;
+        }
     }
     function cancel(task) {
         if (controller || !clock.active || !window.confirm(`取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`)) return;
@@ -194,13 +215,18 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
     async function recover(task) {
         if (restoring || controller || !clock.active || !window.confirm('确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。')) return;
         restoring = true;
+        let failure;
+        const warn = error => {
+            const item = failure ?? reportRuntimeError({ component: 'tasks', stage: 'recover', reason: error ? 'failed' : 'conflict', outcome: 'unconfirmed', error });
+            try { toastr.warning(item?.text ?? '未确认恢复。请检查原聊天、保存版本和有效期。'); } catch { /* The panel may already be detached. */ }
+        };
         try {
             const { recoverAnimaStatus } = await import('./background-generation.js');
             if (!dialog.open) return;
-            if (await recoverAnimaStatus(task)) toastr.success('Anima 状态已恢复，未重发模型请求。');
-            else toastr.warning('未确认恢复。请检查原聊天、保存版本和有效期。');
-        } catch {
-            toastr.warning('恢复结果未确认，请核对聊天。未重发模型请求。');
+            if (await recoverAnimaStatus(task, { onFailure: item => { failure = item; } })) toastr.success('Anima 状态已恢复，未重发模型请求。');
+            else warn();
+        } catch (error) {
+            warn(error);
         } finally {
             restoring = false;
             void refresh();
@@ -219,13 +245,17 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
                 try {
                     await request({ action: 'cancel', cancelKey }, signal);
                     message = '已取消生成。';
-                } catch { message = '任务已变化或取消结果无法确认，请核对最新状态。'; }
+                } catch (error) {
+                    if (current()) message = reportTaskFailure({ stage: 'cancel', error })?.text ?? '任务已变化或取消结果无法确认，请核对最新状态。';
+                }
             }
             if (reviewRequest) {
                 try {
                     await request(reviewRequest, signal);
                     message = '已记录人工核对。';
-                } catch { message = '核对未确认，请检查最新状态。'; }
+                } catch (error) {
+                    if (current()) message = reportTaskFailure({ stage: 'review', error })?.text ?? '核对未确认，请检查最新状态。';
+                }
             }
             if (!current()) return;
             const result = bus ? await bus.call('st.server', 'tasks', { page: target }, { signal })
@@ -245,9 +275,10 @@ function showTasks(getRequestHeaders, bus, history, listeners) {
             more = result.more;
             index.textContent = `第 ${page + 1} 页`;
             notice.textContent = message || (result.tasks.length ? '' : '本页暂无任务');
-        } catch {
+        } catch (error) {
             if (!current()) return;
-            notice.textContent = message + '状态更新失败，请检查连接后刷新。';
+            const failure = reportTaskFailure({ stage: 'list', error });
+            notice.textContent = [message, failure?.text ?? '状态更新失败，请检查连接后刷新。'].filter(Boolean).join(' · ');
             list.replaceChildren();
         } finally {
             if (current()) {

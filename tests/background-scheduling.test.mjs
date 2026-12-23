@@ -1,3 +1,4 @@
+import * as diagnostics from '../public/scripts/runtime-errors.js';
 // node --test tests/background-scheduling.test.mjs
 // node tests/background-scheduling.test.mjs --bench [baseline-source.js]
 import assert from 'node:assert/strict';
@@ -64,6 +65,7 @@ function client(size = 16, warn = noop) {
         },
     };
     const scope = {
+        ...diagnostics,
         chat, chat_metadata, characters, this_chid: 0, selected_group: null, effectInput,
         sha256(input) {
             const start = performance.now();

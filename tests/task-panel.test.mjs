@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import express from 'express';
+import { calibration } from './util/anima-calibration.mjs';
 import { effectInput } from '../public/scripts/util/background-effect-input.js';
 import { chatFileVersion } from '../src/background-generation.js';
 import { jobLocation } from '../src/background-jobs.js';
@@ -76,9 +77,58 @@ async function browser(initTaskPanel, token) {
     };
     try {
         initTaskPanel(headers);
+        const { createExtensionServices, mountServiceCenter } = await import('/extension-services.js');
+        const host = createExtensionServices();
+        host.api.register('private-owner', { id: 'private-service', version: 1, required: { secret: 1 } }, () => () => {});
+        const dispose = mountServiceCenter(host);
+        document.querySelector('[data-action="services"]').click();
+        const dialog = document.querySelector('#runtime_services');
+        await dialog.querySelector('[data-action="start"]').onclick();
+        const notice = dialog.querySelector('[role="status"]').textContent;
+        if (!notice.includes('缺少依赖') || !notice.includes('任务管理 #E') || /private-|secret/.test(dialog.outerHTML)) throw Error('Unsafe service notice');
+        dispose();
         await step('start');
         open();
         await waitFor('已接收');
+        panel().querySelector('details').open = true;
+        await waitFor(notice);
+        const { runtimeErrors } = await import('/runtime-errors.js');
+        const warning = runtimeErrors.report({ stage: 'status', reason: 'http', outcome: 'unknown', response: await fetch('/synthetic') });
+        if (!warning.includes('HTTP 429') || !warning.includes('#1234abcd-123')) throw Error('Missing server correlation');
+        await waitFor(warning);
+        // Real Anima proxy adapter, same-origin native XHR and task records. No extension discovery.
+        const { generateText, reportAnimaFailure } = await import('/anima-api.js');
+        window.SillyTavern = { getContext: () => ({ runtimeErrors }) };
+        for (const [stage, status, id] of [['status', 524, '1234abcd-524'], ['summary', 404, '1234abcd-404']]) {
+            const trace = {};
+            let notice;
+            try {
+                await generateText('private-question', stage === 'status' ? 'status' : 'llm',
+                    { source: 'openai', url: 'https://private.invalid', key: 'private-secret', stream: stage === 'status' }, { trace, purpose: stage });
+            } catch (error) {
+                reportAnimaFailure(stage, { error, response: trace.response, notify: text => { notice = text; } });
+            }
+            if (!notice?.includes(`HTTP ${status}`) || !notice.includes(`#${id}`) || !notice.includes('可能已计费')) throw Error('Missing XHR evidence');
+            await waitFor(notice);
+        }
+        const llm = { source: 'openai', url: 'https://private.invalid', key: 'private-secret' };
+        const extensionSettings = { anima_memory_system: { api: { llm } } };
+        window.SillyTavern = { getContext: () => ({ runtimeErrors, extensionSettings }) };
+        const errors = [];
+        window.toastr = { error: text => errors.push(text) };
+        const execute = window.$('<button id="btn-gc-execute">执行</button>').appendTo(document.body);
+        await import('/calibration.js');
+        for (const status of [429, 404, 524]) {
+            await execute.triggerHandler('click');
+            const text = errors.shift();
+            if (errors.length || !text?.includes(`状态校准 · HTTP ${status} · #abcd1234-${status}`)
+                || !text.includes('可能已计费') || !text.includes('勿重复提交') || /重试|尚未派发|private|<img/.test(text)) throw Error('Unsafe calibration diagnostic');
+            await waitFor(text);
+        }
+        execute.remove();
+        delete window.toastr;
+        if (/private-|secret/.test(panel().innerText)) throw Error('Unsafe diagnostics');
+        panel().querySelector('details').open = false;
         if (!panel().open || !panel().innerText.includes('Card / test')) throw Error('Missing chat');
         window.confirm = () => false;
         button('取消生成').click();
@@ -134,6 +184,7 @@ test('task dialog tracks disconnected jobs, isolated restart, cancellation and p
     const token = randomUUID();
     const endpoint = '/api/background-generation';
     let child, chrome, url, upstream, cancelKey, effect, calls = 0, cancels = 0, reviews = 0;
+    const auxiliary = [], calibrationCalls = [];
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const port = server.address().port;
@@ -227,6 +278,8 @@ test('task dialog tracks disconnected jobs, isolated restart, cancellation and p
         },
         async finish() {
             assert.equal(calls, 3);
+            assert.deepEqual(auxiliary, ['status', 'summary']);
+            assert.deepEqual(calibrationCalls, [429, 404, 524]);
             assert.equal(cancels, 1);
             assert.equal(await status(), 'saved');
             assert.deepEqual((await list())[0].plugins, [{ op: 'anima.status', state: 'done' }]);
@@ -237,8 +290,27 @@ test('task dialog tracks disconnected jobs, isolated restart, cancellation and p
     const read = file => fs.readFileSync(new URL('../public/' + file, import.meta.url), 'utf8');
     const entry = read('index.html').match(/<a id="option_tasks"[^>]*>[\s\S]*?<\/a>/)[0];
     assert.match(read('script.js'), /initTaskPanel\(getRequestHeaders, pageBus\.api\)/);
-    app.get('/', (req, res) => res.send(`<!doctype html><meta charset="utf-8"><style>${read('css/popup.css').replace(/^@import.*$/gm, '')}</style>${entry}<script type="module">import { initTaskPanel } from '/panel.js'; (${browser})(initTaskPanel,'${token}');</script>`));
+    app.get('/', (req, res) => res.send(`<!doctype html><meta charset="utf-8"><style>${read('css/popup.css').replace(/^@import.*$/gm, '')}</style>${entry}<script src="/jquery.js"></script><script type="module">import { initTaskPanel } from '/panel.js'; (${browser})(initTaskPanel,'${token}');</script>`));
     app.get('/util/background-polling.js', (req, res) => res.type('js').send(read('scripts/util/background-polling.js')));
+    app.get('/jquery.js', (req, res) => res.type('js').send(read('lib/jquery-3.5.1.min.js')));
+    app.get('/anima-api.js', (req, res) => res.type('js').send(read('../../Anima-Memory-System/scripts/api.js')));
+    app.get('/calibration.js', (req, res) => res.type('js').send(`
+        import { generateText, reportAnimaFailure } from '/anima-api.js';
+        const buildGCPayload = async () => ({ messages: [{ role: 'user', content: 'private-question' }] });
+        ${calibration}`));
+    app.post('/api/plugins/anima-rag/proxy/forward', express.json(), (req, res) => {
+        if (req.body.purpose === undefined) {
+            const status = [429, 404, 524][calibrationCalls.length] ?? 500;
+            calibrationCalls.push(status);
+            return res.set('X-ST-Request-Id', `abcd1234-${status}`).status(status).send('<img>private-response');
+        }
+        auxiliary.push(req.body.purpose);
+        const status = req.body.purpose === 'status' ? 524 : 404;
+        res.set('X-ST-Request-Id', `1234abcd-${status}`).status(status).send('<img>private-response');
+    });
+    app.get('/synthetic', (req, res) => res.set('X-ST-Request-Id', '1234abcd-123').status(429).send('private-response'));
+    app.get('/extension-services.js', (req, res) => res.type('js').send(read('scripts/extension-services.js')));
+    app.get('/runtime-errors.js', (req, res) => res.type('js').send(read('scripts/runtime-errors.js')));
     app.get('/panel.js', (req, res) => res.type('js').send(read('scripts/task-panel.js')));
     app.post('/model', (req, res) => { calls++; upstream = res; });
     app.use(express.json(), (req, res, next) => req.get('X-Test') === token ? next() : res.sendStatus(403));
@@ -258,10 +330,18 @@ test('task dialog tracks disconnected jobs, isolated restart, cancellation and p
         catch (error) { result.reject(error); res.sendStatus(500); }
     });
     app.post('/error', (req, res) => { result.reject(Error(req.body.message)); res.end(); });
+    // Keep Linux Chrome's socket paths short even under a deep isolated TMPDIR.
+    let chromeTmp = root;
+    if (process.platform === 'linux' && root.length > 52) {
+        const dir = fs.openSync(root, 'r');
+        t.after(() => fs.closeSync(dir));
+        chromeTmp = `/proc/${process.pid}/fd/${dir}`;
+        assert.equal(fs.realpathSync(chromeTmp), fs.realpathSync(root));
+    }
     chrome = spawn(process.env.ST_TASK_BROWSER, ['--headless', '--disable-gpu', '--disable-background-networking', '--disable-component-update', '--disable-sync',
         '--disable-extensions', '--no-first-run', '--no-default-browser-check', '--no-pings', '--proxy-server=http://127.0.0.1:1',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', `--user-data-dir=${root}/chrome`, `http://127.0.0.1:${port}/`],
-    { env: { HOME: root, PATH: process.env.PATH, TMPDIR: root }, stdio: 'ignore' });
+    { env: { HOME: root, PATH: process.env.PATH, TMPDIR: chromeTmp }, stdio: 'ignore' });
     chrome.on('error', result.reject);
     chrome.on('exit', code => result.reject(Error(`Browser exited: ${code}`)));
     await result.promise;

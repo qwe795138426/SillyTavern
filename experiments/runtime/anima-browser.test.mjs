@@ -68,7 +68,7 @@ for (const [mode, [calls, saves, label]] of Object.entries(modes)) {
             '/sha.js': 'node_modules/js-sha256/build/sha256.min.js', '/script.js': 'experiments/runtime/anima-page.mjs',
             '/lib/eventemitter.js': 'public/lib/eventemitter.js', '/soak.js': 'experiments/runtime/anima-soak.mjs',
         };
-        for (const name of ['background-generation', 'extension-services', 'task-panel', 'util/background-polling', 'util/runtime-bus', 'util/runtime-scheduler', 'util/background-effect-input']) {
+        for (const name of ['background-generation', 'runtime-errors', 'extension-services', 'task-panel', 'util/background-polling', 'util/runtime-bus', 'util/runtime-scheduler', 'util/background-effect-input']) {
             files[`/scripts/${name}.js`] = `public/scripts/${name}.js`;
         }
         for (const [url, source] of Object.entries(files)) app.get(url, (_, res) => res.type('js').sendFile(path.resolve(source)));

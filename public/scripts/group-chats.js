@@ -97,6 +97,7 @@ import { POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { compressRequest } from './request-compression.js';
+import { reportRuntimeError } from './runtime-errors.js';
 
 export {
     selected_group,
@@ -729,8 +730,8 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, signal = u
         try {
             return await writeGroupChat(groupId, shouldSaveGroup, force, signal, owner, !deadline && !signal, newChat);
         } catch (error) {
+            if (owner.failure && error === owner.failure) return false;
             if (!owner.started) throw error;
-            console.error('Error saving group chat', error);
             return owner.fail('save_result_unknown');
         } finally {
             session.pending = undefined;
@@ -766,15 +767,23 @@ async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline,
     const saveGroupChatRequest = await Promise.race([deadline.timeout, compression]);
     if (!stillCurrent() || deadline.failure) return false;
     const transport = AbortSignal.timeout(45000);
-    deadline.started = true;
-    const response = await fetch('/api/chats/group/save', { ...saveGroupChatRequest, signal: signal ? AbortSignal.any([signal, transport]) : transport });
+    const response = await deadline.send('/api/chats/group/save', { ...saveGroupChatRequest, signal: signal ? AbortSignal.any([signal, transport]) : transport });
+    if (deadline.blocked) {
+        deadline.notify('warning', deadline.blocked);
+        return false;
+    }
     if (!response.ok) {
-        if (!deadline.rejected(response.status) || !manual || deadline.failure) return false;
+        if (!deadline.rejected(response.status)) return false;
+        if (response.status === 409) {
+            const item = reportRuntimeError({ component: 'save', stage: 'save', reason: 'conflict', outcome: 'rejected', response });
+            deadline.notify('error', item?.text ?? t`Group Chat could not be saved`);
+            return false;
+        }
+        if (!manual || deadline.failure) return false;
         const errorData = await response.json();
         const isIntegrityError = response.status === 400 && errorData?.error === 'integrity' && !force;
         if (!isIntegrityError) {
-            toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group Chat could not be saved`);
-            console.error('Group chat could not be saved', response);
+            deadline.notify('error', t`Check the server connection and reload the page to prevent data loss.`, t`Group Chat could not be saved`);
             return false;
         }
 
@@ -1239,11 +1248,13 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
         // batch while auto mode is armed. Never advance on a rejected member.
         const stopped = params.signal?.aborted;
         stopAutoModeGeneration();
-        if (error?.name === 'UserMessageSaveError') {
-            toastr.warning('群聊消息保存未确认，已停止队列和自动模式。请重新打开聊天核对。', undefined, { preventDuplicates: true });
-        } else if (!stopped) {
-            toastr.warning('群聊队列和自动模式已停止。生成结果未知时，请核对聊天和费用，勿重复发送。', undefined, { timeOut: 0, closeButton: true, preventDuplicates: true });
-        }
+        try {
+            if (!error?.saveNotified && error?.name === 'UserMessageSaveError') {
+                toastr.warning('群聊消息保存未确认，已停止队列和自动模式。请重新打开聊天核对。', undefined, { preventDuplicates: true });
+            } else if (!error?.saveNotified && !stopped) {
+                toastr.warning('群聊队列和自动模式已停止。生成结果未知时，请核对聊天和费用，勿重复发送。', undefined, { timeOut: 0, closeButton: true, preventDuplicates: true });
+            }
+        } catch { /* Preserve the original failure during teardown. */ }
         throw error;
     } finally {
         is_group_generating = false;
