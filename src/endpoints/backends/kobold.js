@@ -1,4 +1,4 @@
-import { checkGeneration, withBackgroundGeneration } from '../../background-generation.js';
+import { checkGeneration, onGenerationDisconnect, withBackgroundGeneration } from '../../background-generation.js';
 import fs from 'node:fs';
 import express from 'express';
 import fetch from 'node-fetch';
@@ -19,8 +19,7 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
 
     const request_prompt = request.body.prompt;
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', async function () {
+    onGenerationDisconnect(request, response_generate, async function () {
         if (request.body.can_abort && !response_generate.writableEnded) {
             try {
                 console.info('Aborting Kobold generation...');

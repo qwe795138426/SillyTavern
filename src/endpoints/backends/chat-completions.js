@@ -1,6 +1,6 @@
 /* eslint-disable dot-notation */
 import { forwardProviderResponse, readProviderFailure, readProviderJson } from './provider-failure.js';
-import { checkGeneration, generationPaused, withBackgroundGeneration } from '../../background-generation.js';
+import { checkGeneration, generationPaused, onGenerationDisconnect, withBackgroundGeneration } from '../../background-generation.js';
 import { markProviderFailure, sendChatCompletion, unknownCompletion } from './completion-result.js';
 import { createHmac } from 'node:crypto';
 import process from 'node:process';
@@ -244,8 +244,7 @@ async function sendClaudeRequest(request, response) {
 
     try {
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
+        onGenerationDisconnect(request, response, function () {
             controller.abort();
         });
         const additionalHeaders = {};
@@ -683,8 +682,7 @@ async function sendMakerSuiteRequest(request, response) {
 
     try {
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
+        onGenerationDisconnect(request, response, function () {
             controller.abort();
         });
 
@@ -832,8 +830,7 @@ async function sendAI21Request(request, response) {
 
     const bodyParams = {};
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
     // Hack to support JSON schema
@@ -911,8 +908,7 @@ async function sendMistralAIRequest(request, response) {
     try {
         const messages = convertMistralMessages(request.body.messages, getPromptNames(request));
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
+        onGenerationDisconnect(request, response, function () {
             controller.abort();
         });
 
@@ -989,8 +985,7 @@ async function sendMistralAIRequest(request, response) {
 async function sendCohereRequest(request, response) {
     const apiKey = readSecret(request.user.directories, SECRET_KEYS.COHERE, request.body.secret_id);
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1093,8 +1088,7 @@ async function sendDeepSeekRequest(request, response) {
     }
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1202,8 +1196,7 @@ async function sendXaiRequest(request, response) {
     }
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1305,8 +1298,7 @@ async function sendAimlapiRequest(request, response) {
     }
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1407,8 +1399,7 @@ async function sendElectronHubRequest(request, response) {
     }
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1516,8 +1507,7 @@ async function sendChutesRequest(request, response) {
     }
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1615,8 +1605,7 @@ async function sendMinimaxRequest(request, response) {
     }
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', function () {
+    onGenerationDisconnect(request, response, function () {
         controller.abort();
     });
 
@@ -1730,8 +1719,7 @@ async function sendAzureOpenAIRequest(request, response) {
         : undefined;
 
     const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', () => controller.abort());
+    onGenerationDisconnect(request, response, () => controller.abort());
 
     const config = {
         method: 'POST',
@@ -2665,8 +2653,7 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
             `${apiUrl}/chat/completions`;
 
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
+        onGenerationDisconnect(request, response, function () {
             controller.abort();
         });
 

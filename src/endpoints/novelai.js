@@ -1,4 +1,4 @@
-import { checkGeneration, withBackgroundGeneration } from '../background-generation.js';
+import { checkGeneration, onGenerationDisconnect, withBackgroundGeneration } from '../background-generation.js';
 import { Buffer } from 'node:buffer';
 
 import fetch from 'node-fetch';
@@ -177,8 +177,7 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
     }
 
     const controller = new AbortController();
-    req.socket.removeAllListeners('close');
-    req.socket.on('close', function () {
+    onGenerationDisconnect(req, res, function () {
         controller.abort();
     });
 

@@ -60,6 +60,25 @@ export function generationPing(req, res) {
     res.sendStatus(204);
 }
 
+/**
+ * The HTTP runtime owns socket close listeners too. In particular Bun uses
+ * one to propagate disconnects to ServerResponse. A background sink has a
+ * private socket instead: only an explicit cancellation closes that socket.
+ * @param {import('express').Request} req Generation request
+ * @param {import('express').Response} res Generation response
+ * @param {() => void} cancel Abort only this provider operation
+ */
+export function onGenerationDisconnect(req, res, cancel) {
+    const socket = req.socket;
+    const release = () => socket.off('close', disconnect);
+    const disconnect = () => {
+        res.off('finish', release);
+        cancel();
+    };
+    socket.once('close', disconnect);
+    res.once('finish', release);
+}
+
 function admitGeneration(res, next) {
     openGenerationRequests++;
     res.once('close', () => { openGenerationRequests--; });

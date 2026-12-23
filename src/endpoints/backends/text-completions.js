@@ -1,4 +1,4 @@
-import { checkGeneration, withBackgroundGeneration } from '../../background-generation.js';
+import { checkGeneration, onGenerationDisconnect, withBackgroundGeneration } from '../../background-generation.js';
 import { forwardProviderResponse, readProviderFailure, readProviderJson } from './provider-failure.js';
 import { markProviderFailure, sendTextCompletion } from './completion-result.js';
 import fetch from 'node-fetch';
@@ -320,8 +320,7 @@ router.post('/generate', checkGeneration, withBackgroundGeneration(async functio
         const baseUrl = request.body.api_server;
 
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', async function () {
+        onGenerationDisconnect(request, response, async function () {
             if (request.body.api_type === TEXTGEN_TYPES.KOBOLDCPP && !response.writableEnded) {
                 await abortKoboldCppRequest(request, trimV1(baseUrl));
             }
