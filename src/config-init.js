@@ -4,7 +4,7 @@ import yaml from 'yaml';
 import color from 'chalk';
 import _ from 'lodash';
 import { serverDirectory } from './server-directory.js';
-import { keyToEnv, setConfigFilePath, stringToBool } from './util.js';
+import { keyToEnv, setConfigFilePath, stringToBool, toBoolean } from './util.js';
 
 const keyMigrationMap = [
     {
@@ -136,10 +136,10 @@ const keyMigrationMap = [
     },
     {
         // The old default was false, so a stored value does not tell a choice from the default.
-        // Every config moves to "auto" once; an environment variable is set on purpose and keeps its value.
+        // Preserve an enabled filter. Only the old default moves to automatic mode.
         oldKey: 'privateAddressWhitelist.enabled',
         newKey: 'privateAddressWhitelist.mode',
-        migrate: () => 'auto',
+        migrate: (value) => toBoolean(value) ? true : 'auto',
         migrateEnv: (value) => value,
     },
 ];
