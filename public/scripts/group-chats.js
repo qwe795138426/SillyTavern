@@ -833,6 +833,7 @@ async function writeGroupChat(groupId, shouldSaveGroup, force, signal, deadline,
         await editGroup(groupId, false, false);
     }
     if (!stillCurrent()) return false;
+    deadline.confirmed();
 }
 
 /**

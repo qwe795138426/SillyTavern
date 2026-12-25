@@ -70,6 +70,29 @@ async function fixture(t) {
     return { app, file, avatar, url, post, load, calls: () => calls };
 }
 
+test('an acknowledged metadata save carries the original running status receipt across the header check', async t => {
+    const f = await fixture(t);
+    const { updateEffect } = await import('../src/background-effects.js');
+    const { effectInput } = await import('../public/scripts/util/background-effect-input.js');
+    const user = { directories: { root: path.resolve(f.file(), '../../..') }, profile: { handle: 'a' } };
+    const chat = [...rows(), { mes: 'synthetic', is_user: false, swipe_id: 0 }];
+    fs.writeFileSync(f.file(), jsonl(chat));
+    const { version } = await f.load();
+    const reply = createHash('sha256').update(JSON.stringify(effectInput(chat.slice(1), 'same'))).digest('hex');
+    const body = { ordinary: true, op: 'anima.status', reply };
+    const rpc = (action, current) => updateEffect(user, f.file(), current, { ...body, action, version: current });
+    body.token = rpc('claim', version).token;
+    assert.equal(rpc('start', version).state, 'running');
+    chat[0].chat_metadata.note = 'metadata only';
+    await trySaveChat(chat, f.file(), false, 'a', 'Bob', '', undefined, { version, user });
+    const next = (await f.load()).version;
+    assert.notEqual(next, version);
+    assert.equal(rpc('check', next).state, 'running');
+    assert.equal(rpc('done', next).state, 'done');
+    assert.equal(rpc('claim', next).state, 'done');
+    assert.equal(f.calls(), 0);
+});
+
 test('a missing chat target fails before creating a directory or returning a new version', async t => {
     const f = await fixture(t);
     for (const body of [undefined, {}, { avatar_url: 'Other.png' }, { file_name: 'missing' }]) {

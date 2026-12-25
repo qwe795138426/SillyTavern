@@ -5053,7 +5053,18 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     if (selected_group && !is_group_generating) {
         if (!dryRun) {
             // Returns the promise that generateGroupWrapper returns; resolves when generation is done
-            return generateGroupWrapper(Boolean(automatic_trigger), type, { quiet_prompt, force_chid, signal: abortController.signal, quietImage, jsonSchema, groupInput });
+            return generateGroupWrapper(Boolean(automatic_trigger), type, {
+                quiet_prompt,
+                quietToLoud,
+                skipWIAN,
+                force_name2,
+                force_chid,
+                signal: abortController.signal,
+                quietImage,
+                quietName,
+                jsonSchema,
+                groupInput,
+            });
         }
 
         const characterIndexMap = new Map(characters.map((char, index) => [char.avatar, index]));
@@ -5070,8 +5081,20 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             .map((member) => characterIndexMap.get(member))
             .filter((index) => index !== undefined && index !== null);
 
-        if (memberIds.length > 0) {
-            if (menu_type != 'character_edit') setCharacterId(memberIds[0]);
+        const dryRunChId = (typeof force_chid === 'number' && characters[force_chid])
+            ? force_chid
+            : memberIds[0];
+
+        if (dryRunChId !== undefined) {
+            if (menu_type != 'character_edit') {
+                const isOutdated = watchChatLoads();
+                const avatar = characters[dryRunChId]?.avatar;
+                const chatId = group.chat_id;
+                await unshallowCharacter(dryRunChId);
+                if (isOutdated() || selected_group !== group.id || group.chat_id !== chatId
+                    || characters[dryRunChId]?.avatar !== avatar || menu_type === 'character_edit') return;
+                setCharacterId(dryRunChId);
+            }
             setCharacterName('');
         } else {
             console.log('No enabled members found');
@@ -8527,6 +8550,12 @@ export class ChatSaveDeadline {
         return false;
     }
 
+    confirmed() {
+        try {
+            if (!this.failure && this.ownsScope() && typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code: 'confirmed' });
+        } catch { /* A diagnostic subscriber cannot invalidate a committed write. */ }
+    }
+
     static refusal(code, ownsScope = captureRuntimeScope()) {
         const reason = code === 'save_wait_timeout' ? 'save_wait' : 'save_unknown';
         const label = reason === 'save_wait' ? '等待保存超时' : '保存结果未知';
@@ -8754,7 +8783,7 @@ async function writeChatSnapshot(deadline, { chatName, withMetadata, mesId, forc
             if (!chatName) {
                 session.saveUnknown = false;
                 session.version = data.version;
-                if (deadline.ownsScope() && typeof runtimeEvents !== 'undefined') runtimeEvents.emit('save', { code: 'confirmed' });
+                deadline.confirmed();
                 session.baseline = baseline;
                 session.savedMetadata = savedMetadata;
                 session.progressBaseline = progressBaseline;

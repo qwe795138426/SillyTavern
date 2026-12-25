@@ -935,17 +935,24 @@ async function writeChat(chatData, filePath, skipIntegrityCheck, handle, cardNam
     const chatIntegritySlug = doIntegrityCheck ? chatData?.[0]?.chat_metadata?.integrity : undefined;
 
     // The first-line stream can still read the old inode after another save replaces it.
-    const before = chatFileVersion(filePath);
-    const valid = !doIntegrityCheck || await checkChatIntegrity(filePath, chatIntegritySlug, fs.statSync(filePath, { bigint: true, throwIfNoEntry: false }));
+    const before = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
+    const valid = !doIntegrityCheck || await checkChatIntegrity(filePath, chatIntegritySlug, before);
     // No await from here through the atomic replacement and receipt. Even
     // force, missing integrity and background writes must compare versions.
+    const after = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
     const current = chatFileVersion(filePath);
     const save = !group && !background && prepareForegroundSave(filePath, chatData, progressId, user);
     if (save?.acknowledged) return { integrity: save.acknowledged, version: current };
+    // The header read ignores metadata-only changes. Keep the stricter client
+    // version precondition independent, including for forced and background saves.
+    if (before?.dev !== after?.dev || before?.ino !== after?.ino || before?.mtimeNs !== after?.mtimeNs || before?.size !== after?.size) {
+        const Mismatch = !group && !matchesVersion(current, version) ? VersionConflictError : IntegrityMismatchError;
+        throw new Mismatch('Chat integrity check failed: the file changed during the integrity check.');
+    }
     if (!group && !matchesVersion(current, version)) {
         throw new VersionConflictError('Chat integrity check failed: version conflict.');
     }
-    if (!valid || before !== current || save?.stale) {
+    if (!valid || save?.stale) {
         const Mismatch = save?.stale ? BackgroundConflictError : IntegrityMismatchError;
         throw new Mismatch(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
     }
@@ -970,7 +977,8 @@ async function writeChat(chatData, filePath, skipIntegrityCheck, handle, cardNam
     prepareJobCommit(committedJob, jsonlData);
     tryWriteFileSync(filePath, jsonlData);
     const committed = group ? undefined : chatFileVersion(filePath);
-    if (!group) recordEffects(user, filePath, chatData, before, committed, committedJob);
+    // Carry receipts from the verified pre-write version, not the header stat snapshot.
+    if (!group) recordEffects(user, filePath, chatData, current, committed, committedJob);
     checkpointJob(committedJob, 'saved', committed);
     foregroundSaved(save);
     if (!group && !committedJob) notifyBackgroundChange(user);

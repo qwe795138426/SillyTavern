@@ -1,6 +1,6 @@
 # SillyTavern · 统一运行时整合版 1.20.1
 
-基于官方 [1.20.1](https://github.com/SillyTavern/SillyTavern/releases/tag/1.20.1)（`591f1ebe6`）合并，保留整合版的 Bun 启动、Express 5 适配、后台生成及未知结果保护。升级前请备份数据和配置；本版沿用上游的私网请求过滤、可信代理与上传大小配置迁移。
+基于官方 [1.20.1](https://github.com/SillyTavern/SillyTavern/releases/tag/1.20.1)（`591f1ebe6`），并合入了 [staging 至 b48ed9ad1](https://github.com/SillyTavern/SillyTavern/commit/b48ed9ad108d8c54d52da7fdb8b84cd16d2d38b7)，保留整合版的 Bun 启动、Express 5 适配、后台生成及未知结果保护。升级前请备份数据和配置；本版沿用上游的私网请求过滤、可信代理与上传大小配置迁移。
 
 这个分支把后台生成、聊天保存、插件服务、调度和运行诊断接入同一套宿主接口，让任务有明确的归属、阶段和回执。它基于 SillyTavern，保留现有聊天格式、事件与插件接口，并逐步引入可撤销、可观察的服务生命周期。
 
@@ -139,6 +139,8 @@ ST_RUNTIME=node ./start.sh        # 显式使用 Node
 ```
 
 Bun 是执行 JavaScript 的运行时；本项目的“统一运行时”是宿主服务、调度、归属和回执机制，两者不是同一个开关。使用 Bun 不会自动启用实验服务或 Anima `active` 模式。
+
+酒馆助手整合版沿用原有的自动渲染恢复，默认开启。若与其他插件冲突，可在酒馆助手的渲染器实验功能中关闭「启用渲染恢复」。
 
 配套插件分别存放在个人 Fork 的 `maintenance/integration` 分支。本体仓库不打包插件源码、用户数据或 `node_modules`：
 
