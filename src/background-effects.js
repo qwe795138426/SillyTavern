@@ -264,7 +264,7 @@ export function updateEffect(user, file, version, body, observeLease = undefined
                 // A suspended tab can deliver telemetry before the validated result. Neither
                 // extend nor consume the expired ticket until checkpoint or settlement.
                 if (expired && (action === 'progress' || action === 'renew')) return { state: 'unknown' };
-                if (action === 'detached' && fromProxy && task.sent && !task.legacy && task.stage === 'provider') {
+                if (action === 'detached' && fromProxy && task.sent && !task.legacy && ['provider', 'first'].includes(task.stage)) {
                     const key = checkpoint(target, version, reply, body.data, now, true);
                     return change(finish({ ...task, checkpoint: key }, 'unknown', key ? 'received' : 'format', now));
                 }

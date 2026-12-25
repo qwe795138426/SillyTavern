@@ -13,9 +13,43 @@ function copy(value) {
 function createTextCompute() {
     const minLength = 1024, maxLength = 65536;
     const slots = [];
+    const prefixes = [];
     let revoked = false;
     function clear() {
         slots.length = 0;
+        prefixes.length = 0;
+    }
+    // Project already trimmed message parts, never mutable chat objects. Only
+    // exact values are reusable; the final dynamic WI suffix stays caller-owned.
+    function scanPrefix(parts) {
+        if (!Array.isArray(parts)) throw failure('INVALID_BODY');
+        const count = parts.length;
+        if (revoked || !Number.isSafeInteger(count) || count < 1 || count > 256) return;
+        let length = count * 2 - 1;
+        const snapshot = [];
+        for (let i = 0; i < count; ++i) {
+            const part = parts[i];
+            if (part !== undefined && typeof part !== 'string') throw failure('INVALID_BODY');
+            const text = part ?? '';
+            length += text.length;
+            if (length > maxLength) return;
+            snapshot.push(text);
+        }
+        if (revoked || length < minLength) return;
+        let base;
+        for (const slot of prefixes) {
+            const n = slot.parts.length;
+            if (n > count || !slot.parts.every((value, i) => value === snapshot[i])) continue;
+            if (n === count) return slot.text;
+            if (!base || n > base.parts.length) base = slot;
+        }
+        const joiner = '\n\x01';
+        const text = base ? base.text + joiner + snapshot.slice(base.parts.length).join(joiner)
+            : '\x01' + snapshot.join(joiner);
+        if (!prefixes.length && !slots.length) queueMicrotask(clear);
+        if (prefixes.length === 2) prefixes.shift();
+        prefixes.push({ parts: snapshot, text });
+        return text;
     }
     function lower(text) {
         if (typeof text !== 'string') throw failure('INVALID_BODY');
@@ -25,7 +59,7 @@ function createTextCompute() {
         }
         const result = text.toLowerCase();
         if (!revoked && result.length <= maxLength) {
-            if (!slots.length) queueMicrotask(clear);
+            if (!slots.length && !prefixes.length) queueMicrotask(clear);
             // Alternating scan depths are common; don't retain a book's worth of variants.
             if (slots.length === 2) slots.shift();
             slots.push({ text, result });
@@ -33,7 +67,7 @@ function createTextCompute() {
         return result;
     }
     return {
-        api: Object.freeze({ version: 1, lower }),
+        api: Object.freeze({ version: 1, lower, scanPrefix }),
         revoke() {
             revoked = true;
             clear();
@@ -91,9 +125,15 @@ export function createRuntimeBus() {
         const dispose = () => {
             if (names.get(name) !== owner) return;
             names.delete(name);
+            // Queued notifications belong to this publisher, not a successor
+            // with the same name. Leave subscriptions and discovery events intact.
+            for (const sub of listeners) {
+                if (sub.name === name && sub.version === version) sub.queue.length = 0;
+            }
+            // Aborting a handler can register its replacement synchronously.
+            publish('st.bus', 'ownerChanged', { name, version, available: false });
             signal?.removeEventListener('abort', dispose);
             for (const call of pending.values()) if (call.owner === owner) call.cancel('REVOKED');
-            publish('st.bus', 'ownerChanged', { name, version, available: false });
         };
         signal?.addEventListener('abort', dispose, { once: true });
         publish('st.bus', 'ownerChanged', { name, version, available: true });

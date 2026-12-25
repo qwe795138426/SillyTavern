@@ -27,27 +27,60 @@ export function createBackgroundRuntime(options) {
             const peers = clients.get(id) ?? new Set();
             if (paused || peers.size >= 4) return res.sendStatus(503);
             clients.set(id, peers);
-            peers.add(res);
-            res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
-            res.write('retry: 1000\n\n');
-            const heartbeat = setInterval(() => {
-                if (!res.write(': ping\n\n')) res.destroy();
-            }, 20000).unref();
-            res.once('close', () => {
+            let heartbeat;
+            let active = true;
+            const cleanup = () => {
+                if (!active) return false;
+                active = false;
                 clearInterval(heartbeat);
-                peers.delete(res);
-                if (!peers.size) clients.delete(id);
-            });
+                peers.delete(peer);
+                if (!peers.size && clients.get(id) === peers) clients.delete(id);
+                res.removeListener('close', cleanup);
+                res.removeListener('error', onError);
+                return true;
+            };
+            const terminate = method => {
+                // Release capacity even if the transport throws or never emits close.
+                if (!cleanup()) return;
+                try {
+                    res[method]();
+                } catch {
+                    console.warn('Could not close runtime event peer.');
+                }
+            };
+            const onError = () => terminate('destroy');
+            const peer = {
+                write(data) {
+                    if (!active) return;
+                    try {
+                        if (!res.write(data)) terminate('destroy');
+                    } catch {
+                        terminate('destroy');
+                    }
+                },
+                close() { terminate('end'); },
+            };
+            peers.add(peer);
+            try {
+                // Headers and the first write can synchronously close the response.
+                res.once('close', cleanup);
+                res.once('error', onError);
+                res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
+                peer.write('retry: 1000\n\n');
+                if (active) heartbeat = setInterval(() => peer.write(': ping\n\n'), 20000).unref();
+            } catch {
+                terminate('destroy');
+            }
         },
         // Invalidation only. Re-read authenticated status and version on every wake.
         notify(user) {
-            for (const res of clients.get(key(user)) ?? []) {
-                if (!res.write('data: 1\n\n')) res.destroy();
+            for (const peer of clients.get(key(user)) ?? []) {
+                peer.write('data: 1\n\n');
             }
         },
         close() {
             paused = true;
-            for (const peers of clients.values()) for (const res of peers) res.end();
+            for (const peers of clients.values()) for (const peer of peers) peer.close();
         },
     };
 }

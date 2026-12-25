@@ -47,10 +47,11 @@ export function generationPing(req, res) {
     res.set('Cache-Control', 'no-store');
     res.set('X-ST-Generation-Protocol', generationProtocol);
     res.set('X-ST-Generation-State', paused ? 'maintenance' : 'open');
-    if (paused && req.user?.profile?.admin) {
+    if ((paused || req.query.activity === '1') && req.user?.profile?.admin) {
         const pending = [...jobs.values()].filter(job => ['queued', 'running', 'ready', 'saving', 'conflict'].includes(job.state));
         res.set('X-ST-Generation-Requests', String(openGenerationRequests));
         res.set('X-ST-Generation-Jobs', String(pending.length));
+        res.set('X-ST-Runtime-Work', String(runtime?.size?.() ?? 0));
     }
     // Pre-protocol pages check only HTTP success before clearing their editor.
     // Keep session renewal independent of generation admission.
@@ -141,7 +142,7 @@ export function installStatusDispatch(app, account = undefined) {
                     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error('Invalid key');
                     return value;
                 });
-                transition('detached', { updates: delta.updates });
+                if (transition('detached', { updates: delta.updates }).state === 'unknown') binding.notify?.(user);
             } catch { /* Truncated, stale or unrecognized responses stay unconfirmed. */ }
         };
     };

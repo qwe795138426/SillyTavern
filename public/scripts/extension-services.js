@@ -77,8 +77,17 @@ function createScope(id) {
             }
         }
         // Auto-fire emitters can call the listener during registration.
-        dispose(() => bus.removeListener(event, listener));
-        bus.on(event, listener);
+        const off = () => bus.removeListener(event, listener);
+        dispose(off);
+        try {
+            bus.on(event, listener);
+        } catch (error) {
+            cleanup.delete(off);
+            safely(off);
+            throw error;
+        }
+        // Some auto-fire emitters insert the listener only after the callback.
+        if (signal.aborted) safely(off);
     }
     function later(fn, ms = 0) {
         signal.throwIfAborted();
@@ -163,6 +172,12 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         for (const key of entry.optional.keys()) {
             if (entry.required.has(key)) throw new ServiceError('INVALID_DEPENDENCIES', [id, key]);
         }
+        // Dependency getters and iterators may synchronously close this host,
+        // unload the extension or register another owner of this name.
+        checkOpen();
+        if (disabled.has(owner)) throw new ServiceError('DISABLED', [owner]);
+        if (entries.has(id)) throw new ServiceError('DUPLICATE', [id]);
+        if (entries.size >= serviceLimits.registrations) throw new ServiceError('LIMIT', [id]);
         entries.set(id, entry);
         return () => {
             if (entries.get(id) !== entry) return;

@@ -31,7 +31,8 @@ const upstream = createServer((req, res) => {
     started();
 });
 app.use(express.json(), (req, _, next) => { req.user = user; next(); });
-installBackgroundRuntime({ paused: false });
+let wakes = 0;
+installBackgroundRuntime({ paused: false, notify(owner) { assert.equal(owner, user); wakes++; } });
 installStatusDispatch(app);
 await plugin.init(app);
 const proxy = createServer(app);
@@ -59,6 +60,7 @@ try {
         client.on('error', () => {});
         client.end(data);
         await ready;
+        if (mode === 'stream') assert.equal(rpc('progress', { phase: 'first' }).state, 'running');
         client.destroy();
         await wait(60);
         complete();
@@ -76,6 +78,7 @@ try {
         assert.equal(chatFileVersion(file), version);
     }
     assert.equal(calls, 3);
+    assert.equal(wakes, 2);
     console.log('JSON and complete SSE recoverable, truncated SSE excluded, 3 requests, 0 replays');
 } finally {
     proxy.close(); upstream.close();

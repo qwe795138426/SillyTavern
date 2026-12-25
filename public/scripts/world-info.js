@@ -307,7 +307,9 @@ class WorldInfoBuffer {
         const MATCHER = '\x01';
         const JOINER = '\n' + MATCHER;
         if (depth !== this.#chatDepth) {
-            this.#chatPrefix = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
+            const parts = this.#depthBuffer.slice(this.#startDepth, depth);
+            const compute = typeof pageBus !== 'undefined' && pageBus.api.version === 1 ? pageBus.api.compute : undefined;
+            this.#chatPrefix = (compute?.version === 1 ? compute.scanPrefix?.(parts) : undefined) ?? MATCHER + parts.join(JOINER);
             this.#chatDepth = typeof depth === 'number' ? depth : 0;
         }
         let result = this.#chatPrefix;

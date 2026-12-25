@@ -29,6 +29,8 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
         task.done = true;
         task.state = outcome;
         task.completed = now();
+        // A retained dependency promise needs only ownership and freshness.
+        tasks.set(task.promise, { account: task.account, completed: task.completed, done: true });
         task.signal?.removeEventListener('abort', task.cancel);
         task.stop.abort();
         task.group.delete(task);
@@ -114,7 +116,12 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
     }
 
     function run(account, spec, fn) {
-        const { kind, lane, channel, target, priority = 0, signal, depends = [], refresh } = spec;
+        const { kind, lane, channel, target, priority = 0, signal, depends = [], refresh: request } = spec;
+        // Read extension-owned descriptors before observing queue capacity.
+        if (!Array.isArray(depends) || typeof fn !== 'function') return Promise.reject(error('INVALID_TASK'));
+        const inputs = Array.from(depends);
+        const refresh = request && { key: request.key, version: request.version, fields: request.fields };
+        if (refresh && Array.isArray(refresh.fields)) refresh.fields = [...refresh.fields];
         const ordered = kind === 'write' || kind === 'transform';
         if (!account || !['read', 'transform', 'write', 'charge'].includes(kind) || !Object.hasOwn(capacity, lane)
             || (ordered && !target) || (kind === 'charge' && (lane !== 'model' || !channel))
@@ -124,13 +131,14 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
         if (signal?.aborted) return rejectBeforeQueue(account, signal.reason);
         const group = accounts.get(account) ?? new Set();
         const waiting = [...group].filter(t => t.lane === lane && t.state !== 'running');
-        const obsolete = refresh?.key && refresh.version && refresh.fields?.length && !depends.length ? waiting.filter(t =>
+        const obsolete = refresh?.key && refresh.version && refresh.fields?.length && !inputs.length ? waiting.filter(t =>
             t.state === 'queued' && t.refresh?.key === refresh.key && t.refresh.version === refresh.version
             && !t.dependencies.length && t.refresh.fields.every(field => refresh.fields.includes(field))) : [];
         if (waiting.length - obsolete.length >= queueLimit) return rejectBeforeQueue(account, error('QUEUE_FULL'));
-        const task = { account, group, lane, channel, priority, signal, refresh: refresh && { ...refresh, fields: [...refresh.fields] }, run: fn, key: ordered ? target : undefined,
+        const task = { account, group, lane, channel, priority, signal, refresh, run: fn, key: ordered ? target : undefined,
             state: 'waiting', queued: now(), id: ++sequence, order: sequence, dependencies: [], stop: new AbortController() };
         const promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
+        task.promise = promise;
         tasks.set(promise, task);
         accounts.set(account, group);
         group.add(task);
@@ -145,7 +153,7 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
             task.state = 'queued';
             pump(group);
         };
-        if (depends.length) Promise.all(depends.map(dep => waitFor(task, dep))).then(ready, err => finish(task, 'failed', err));
+        if (inputs.length) Promise.all(inputs.map(dep => waitFor(task, dep))).then(ready, err => finish(task, 'failed', err));
         else ready([]);
         return promise;
     }

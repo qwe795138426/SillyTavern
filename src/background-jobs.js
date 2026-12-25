@@ -228,8 +228,15 @@ export async function reconcileJobs(user, target, getVersion) {
             let state = 'interrupted';
             let history;
             if (version && record.state === 'saving') {
-                const raw = await fs.promises.readFile(file, 'utf8');
-                if (digest(raw) === record.contentHash && version === getVersion(file)) {
+                let raw;
+                try {
+                    raw = await fs.promises.readFile(file, 'utf8');
+                } catch (error) {
+                    // Deletion during the asynchronous read must not strand a
+                    // saving job forever. Other I/O failures are not proof.
+                    if (error.code !== 'ENOENT' || getVersion(file)) throw error;
+                }
+                if (raw !== undefined && digest(raw) === record.contentHash && version === getVersion(file)) {
                     history = raw.split('\n').map(line => JSON.parse(line));
                     const last = history.at(-1);
                     if (history.length === record.count + 2 && last?.extra?.background_id === record.id && !last.extra.background_draft && !last.is_user && !last.is_system) {
@@ -243,8 +250,12 @@ export async function reconcileJobs(user, target, getVersion) {
                     || current.revision !== snapshot.revision || !['queued', 'running', 'ready', 'saving', 'conflict'].includes(current.state)) {
                     return { write: false };
                 }
+                // Taking the record lock is not a lock on the chat. Revalidate
+                // at commit, before issuing any rights from an earlier snapshot.
+                const latest = getVersion(file);
+                if (latest !== version) state = 'interrupted';
                 if (state === 'saved') recordEffects(user, file, history, current.version, version, { meta: current });
-                return { record: terminal(current, state, version, state === 'interrupted' ? 'restart' : undefined) };
+                return { record: terminal(current, state, latest, state === 'interrupted' ? 'restart' : undefined) };
             });
         } catch {
             console.warn('Could not reconcile a background task. No request was sent.');
