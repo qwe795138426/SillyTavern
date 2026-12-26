@@ -44,8 +44,20 @@ function button(label, onclick) {
 }
 
 function taskRow(task, cancel, review, recover) {
-    const row = element('section');
-    row.append(element('hr'), element('strong', `${task.avatar.slice(0, -4)} / ${task.file}`));
+    const row = element('section', '', 'rt-card');
+    const title = element('div', '', 'rt-heading');
+    title.append(element('strong', `${task.avatar.slice(0, -4)} / ${task.file}`));
+    const statuses = [task.generation?.state, ...task.plugins.map(plugin => plugin.state)];
+    const attention = task.generation?.reviewKey || statuses.some(state => ['conflict', 'failed', 'unknown', 'interrupted'].includes(state));
+    const active = statuses.some(state => ['queued', 'running', 'ready', 'saving', 'submitted', 'reserved'].includes(state));
+    row.taskAttention = Boolean(attention);
+    row.taskActive = active;
+    if (attention || active) {
+        const tag = element('span', attention ? '需关注' : '进行中', 'rt-state');
+        tag.setAttribute('data-tone', attention ? 'attention' : 'active');
+        title.append(tag);
+    }
+    row.append(title);
     const job = task.generation;
     if (job) {
         const line = ['后台生成', states[job.state]];
@@ -54,7 +66,7 @@ function taskRow(task, cancel, review, recover) {
         row.append(element('div', line.join(' · ')));
         if (job.started) row.append(element('small', `开始于 ${new Date(job.started).toLocaleString()}`));
         if (job.phase === 'unknown') {
-            row.append(element('div', job.reviewKey ? states.unknown : '已人工核对，未重发请求'));
+            row.append(element('div', job.reviewKey ? states.unknown : '已人工核对，未重发请求', job.reviewKey ? 'rt-warning' : 'rt-note'));
             if (job.hordeTask) row.append(element('div', `请核对 Horde 原任务 ${job.hordeTask}，勿重新提交。`));
             if (job.reviewKey) row.append(button('已核对用量', () => review(task)));
         }
@@ -189,7 +201,7 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     dialog.setAttribute('aria-label', '任务管理');
     dialog.addEventListener('keydown', event => event.stopPropagation());
     const body = element('div', '', 'popup-body');
-    const controls = element('div', '', 'flex-container alignItemsCenter');
+    const controls = element('div', '', 'rt-heading');
     const previous = button('上一页', () => manual(page - 1));
     const next = button('下一页', () => manual(page + 1));
     const index = element('span');
@@ -201,8 +213,43 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     const stale = element('strong', '列表已过期，请勿按旧状态操作。');
     stale.setAttribute('data-i18n', stale.textContent);
     stale.hidden = true;
-    controls.append(element('h3', '任务管理'), reload, previous, index, next, button('关闭', () => dialog.close()));
-    body.append(controls, element('small', '每个聊天仅显示最近的生成与插件记录。取消无法保证停止供应商计费。试点计时含排队，次数按开始回执统计。同进程 CPU 和内存无法精确分摊。'), notice, stale, list);
+    controls.append(element('h3', '任务管理'));
+    if (document.getElementById('runtime_services_open')) {
+        controls.append(button('运行时服务', () => document.getElementById('runtime_services_open')?.click()));
+    }
+    controls.append(reload, button('关闭', () => dialog.close()));
+    const tools = element('div', '', 'rt-tools');
+    const overview = element('span', '', 'rt-summary');
+    const filters = new Map();
+    let filter = 'all';
+    const empty = element('div', '本页没有符合条件的任务', 'rt-note');
+    empty.hidden = true;
+    // Local view only: filtering never authorizes an action or another read.
+    function applyFilter() {
+        for (const [key, control] of filters) control.setAttribute('aria-pressed', String(key === filter));
+        let shown = 0;
+        for (const node of list.children) {
+            node.hidden = filter === 'active' ? !node.taskActive : filter === 'attention' && !node.taskAttention;
+            if (!node.hidden) shown++;
+        }
+        empty.hidden = !list.children.length || shown > 0;
+    }
+    for (const [key, label] of [['all', '全部'], ['active', '进行中'], ['attention', '需关注']]) {
+        const control = button(label, () => {
+            filter = key;
+            applyFilter();
+            list.scrollTop = 0;
+        });
+        filters.set(key, control);
+        tools.append(control);
+    }
+    applyFilter();
+    const pages = element('div', '', 'rt-actions');
+    pages.append(previous, index, next);
+    pages.hidden = true;
+    tools.append(overview);
+    body.append(controls, tools, notice, stale, empty, list, pages,
+        element('small', '每个聊天仅显示最近记录。取消无法保证停止供应商计费。', 'rt-note'));
     const errors = element('details');
     const summary = element('summary', '本页错误（最近 32 条）');
     summary.setAttribute('data-i18n', summary.textContent);
@@ -210,7 +257,12 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     const showErrors = () => {
         if (!dialog.open || !checkOwner()) return;
         const visible = recentRuntimeErrors().filter(item => !polling.denied || item.id === polling.refusal);
-        records.replaceChildren(...visible.map(item => element('p', `${new Date(item.time).toLocaleTimeString()} · ${item.text} ×${item.count} · ${item.detail}`)));
+        records.replaceChildren(...visible.map(item => {
+            const record = element('div', '', 'rt-card');
+            record.append(element('strong', `${item.text} ×${item.count}`), element('div', new Date(item.time).toLocaleTimeString(), 'rt-metrics'),
+                element('div', item.detail));
+            return record;
+        }));
     };
     errors.append(summary, records);
     errors.addEventListener('toggle', showErrors);
@@ -237,6 +289,9 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
         dialog.addEventListener('close', () => listeners.delete(update), { once: true });
         body.append(details);
     }
+    const help = element('details');
+    help.append(element('summary', '统计说明'), element('p', '筛选仅作用于本页。同一聊天可能同时有进行中和需关注的任务。试点计时含排队，次数按开始回执统计。同进程 CPU 和内存无法精确分摊。'));
+    body.append(help);
     dialog.append(body);
     document.body.append(dialog);
     dialog.showModal();
@@ -246,8 +301,10 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
         rows = undefined;
         stale.hidden = true;
         list.replaceChildren();
-        log.textContent = index.textContent = '';
+        empty.hidden = true;
+        overview.textContent = log.textContent = index.textContent = '';
         more = false;
+        pages.hidden = page === 0;
     }
     function current() {
         return dialog.open && clock.active && checkOwner();
@@ -408,11 +465,15 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
                 task => act(view, task, 'cancel', `取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`),
                 task => act(view, task, 'review', `确认已核对 ${task.avatar} / ${task.file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`),
                 task => act(view, task, 'recover', '确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。'))));
+            const cards = [...list.children];
+            overview.textContent = `本页 ${cards.length} · 进行中 ${cards.filter(node => node.taskActive).length} · 需关注 ${cards.filter(node => node.taskAttention).length}`;
+            applyFilter();
             if (focusedKey) [...list.querySelectorAll('button')].find(node => node.value === focusedKey)?.focus({ preventScroll: true });
             if (!active()) return;
             rows = view;
             stale.hidden = true;
             more = result.more;
+            pages.hidden = page === 0 && !more;
             index.textContent = `第 ${page + 1} 页`;
             display(result.tasks.length ? '' : '本页暂无任务');
             message = '';

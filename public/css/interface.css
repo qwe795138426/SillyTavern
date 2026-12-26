@@ -1,0 +1,466 @@
+/* Keep surface tints and blur in the theme and layout stylesheets. */
+:root {
+    --st-ui-muted: color-mix(in srgb, var(--SmartThemeBodyColor) 74%, var(--SmartThemeEmColor));
+    --st-ui-accent: color-mix(in srgb, var(--SmartThemeBodyColor) 58%, var(--SmartThemeQuoteColor));
+    --st-ui-line: color-mix(in srgb, var(--SmartThemeBodyColor) 18%, var(--SmartThemeBorderColor));
+    --st-ui-wash: color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent);
+    --st-ui-highlight: color-mix(in srgb, var(--st-ui-accent) 15%, transparent);
+    --st-ui-shadow: 0 0.4rem 1.5rem color-mix(in srgb, var(--SmartThemeShadowColor) 65%, transparent);
+    --st-ui-gap: calc(var(--mainFontSize) * 0.55);
+    --st-ui-radius: calc(var(--mainFontSize) * 0.45);
+    --st-ui-focus: 2px solid var(--st-ui-accent);
+}
+
+.welcomePanel {
+    gap: var(--st-ui-gap);
+    padding: clamp(10px, 1.6vw, 1.5rem);
+}
+
+.welcomePanel .welcomeHeader {
+    border-bottom: 1px solid var(--st-ui-line);
+    padding-block: var(--st-ui-gap) calc(1.5 * var(--st-ui-gap));
+}
+
+.welcomePanel .welcomeShortcuts {
+    gap: var(--st-ui-gap);
+    padding-block: calc(var(--st-ui-gap) / 2);
+}
+
+.welcomePanel .recentChatList .noRecentChat {
+    color: var(--st-ui-muted);
+    padding-block: 1.4em;
+}
+
+.welcomeRecent .recentChatList {
+    gap: calc(var(--st-ui-gap) / 2);
+}
+
+.welcomeRecent .recentChatList .recentChat {
+    border-color: var(--st-ui-line);
+    background-color: var(--st-ui-wash);
+    border-radius: var(--st-ui-radius);
+    padding: var(--st-ui-gap);
+}
+
+.welcomeRecent .recentChatList .recentChat:is(:hover, :focus-within) {
+    border-color: var(--st-ui-accent);
+    background-color: var(--st-ui-highlight);
+}
+
+#top-bar {
+    box-shadow: inset 0 -1px var(--st-ui-line), var(--st-ui-shadow);
+}
+
+#top-settings-holder .drawer-icon {
+    border-radius: var(--st-ui-radius);
+    transition: opacity var(--animation-duration), background-color var(--animation-duration);
+}
+
+#top-settings-holder .drawer-icon.closedIcon {
+    opacity: 0.72;
+}
+
+#top-settings-holder .drawer-icon:is(.openIcon, :hover, :focus-visible) {
+    opacity: 1;
+    background-color: var(--st-ui-highlight);
+}
+
+#top-settings-holder .drawer-icon.openIcon {
+    box-shadow: inset 0 -2px var(--st-ui-accent);
+}
+
+.drawer-content,
+.popup:not(.transparent_dialogue_popup),
+#options,
+#extensionsMenu,
+#character_context_menu {
+    border-color: var(--st-ui-line);
+    box-shadow: var(--st-ui-shadow);
+}
+
+:is(#extensions_settings, #extensions_settings2) .inline-drawer-toggle.inline-drawer-header,
+#user-settings-block h4,
+.standoutHeader {
+    background-image: none;
+    background-color: var(--st-ui-wash);
+    border-color: transparent;
+    border-inline-start-color: var(--st-ui-accent);
+    border-radius: var(--st-ui-radius);
+    padding-inline: var(--st-ui-gap);
+}
+
+:is(#extensions_settings, #extensions_settings2) .inline-drawer-toggle.inline-drawer-header:hover,
+.standoutHeader.inline-drawer-header:hover {
+    filter: none;
+    background-color: var(--st-ui-highlight);
+}
+
+.standoutHeader ~ .inline-drawer-content {
+    background-color: transparent;
+    border-color: var(--st-ui-line);
+}
+
+:where(.drawer-content, .popup) :is(.text_pole, .menu_button) {
+    border-radius: var(--st-ui-radius);
+    border-color: var(--st-ui-line);
+}
+
+:where(.drawer-content, .popup) :is(input, textarea).text_pole {
+    background-color: var(--st-ui-wash);
+}
+
+#rm_print_characters_block:not(.group_overlay_mode_select) :is(.character_select, .group_select, .bogus_folder_select):is(:hover, :focus-within) {
+    background-color: var(--st-ui-highlight);
+}
+
+#rm_print_characters_block :is(.ch_description, .ch_additional_info),
+.mes_block .timestamp {
+    color: var(--st-ui-muted);
+}
+
+.mes_block .timestamp {
+    font-variant-numeric: tabular-nums;
+    font-size: calc(var(--mainFontSize) * 0.78);
+}
+
+/* Only the standard transcript gets wider gutters. */
+:where(body:not(.documentstyle, .bubblechat, .waifuMode)) :where(#chat) > .mes:not(.smallSysMes) {
+    padding-block-start: calc(var(--st-ui-gap) * 1.6);
+    padding-inline: clamp(10px, 1.4vw, 1.25em);
+}
+
+:where(body:not(.waifuMode)) .mes_block > .mes_text {
+    line-height: 1.6;
+}
+
+:where(body:not(.waifuMode)) .mes_block > .mes_text > p:not(:last-child) {
+    margin-block-end: 0.8em;
+}
+
+.mes_buttons .mes_button {
+    opacity: 0.65;
+    filter: drop-shadow(0 0 2px var(--SmartThemeShadowColor));
+}
+
+.mes_buttons .mes_button:is(:hover, :focus-visible) {
+    opacity: 1;
+}
+
+#send_form {
+    border-color: var(--st-ui-line);
+    box-shadow: inset 0 1px var(--st-ui-wash);
+}
+
+#send_form:has(#send_textarea:focus-visible) {
+    border-color: var(--st-ui-accent);
+    outline: var(--st-ui-focus);
+    outline-offset: -2px;
+}
+
+#send_textarea::placeholder {
+    opacity: 1;
+}
+
+#send_form:not(.no-connection) #send_but {
+    color: var(--st-ui-accent);
+    background-color: var(--st-ui-highlight);
+    border-radius: var(--st-ui-radius);
+    opacity: 1;
+}
+
+#options .options-content {
+    border-color: var(--st-ui-line);
+}
+
+#options .options-content a,
+#extensionsMenu > .extension_container > div,
+#extensionsMenu > div:not(.extension_container) {
+    padding: 0.4em 0.65em;
+    border-radius: var(--st-ui-radius);
+    opacity: 0.9;
+}
+
+#options .options-content a:is(:hover, :focus-visible),
+#extensionsMenu > .extension_container > div:is(:hover, :focus-visible),
+#extensionsMenu > div:not(.extension_container):is(:hover, :focus-visible) {
+    background-color: var(--st-ui-highlight);
+    opacity: 1;
+}
+
+.popup-controls {
+    gap: var(--st-ui-gap);
+}
+
+.popup-controls .menu_button {
+    padding: 0.45em 0.95em;
+    border-radius: var(--st-ui-radius);
+}
+
+.popup-controls .menu_button_default {
+    border-color: var(--st-ui-accent);
+    box-shadow: inset 0 -2px var(--st-ui-accent);
+}
+
+:where(#top-settings-holder, #movingDivs, #chat, #send_form, #options, #extensionsMenu, #character_context_menu, .popup, #runtime_services)
+:is(.interactable, .menu_button, .text_pole, button, select, summary, a):focus-visible {
+    outline: var(--st-ui-focus);
+    outline-offset: -2px;
+}
+
+/* Runtime dialogs share a readable measure; keep the paged list independently scrollable. */
+:is(#task_panel, #runtime_services) {
+    width: min(46rem, 94vw);
+    max-height: 92dvh;
+    min-height: 0;
+    padding: calc(2 * var(--st-ui-gap));
+    color: var(--SmartThemeBodyColor);
+    background-color: var(--SmartThemeBlurTintColor);
+    border: 1px solid var(--st-ui-line);
+    border-radius: calc(2 * var(--st-ui-radius));
+    box-shadow: var(--st-ui-shadow);
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+    text-align: start;
+}
+
+#runtime_services:not(.popup)::backdrop {
+    background-color: var(--black30a);
+}
+
+body:not(.no-blur) #runtime_services:not(.popup)::backdrop {
+    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+}
+
+:is(#task_panel, #runtime_services) .popup-body {
+    overflow-y: auto;
+    gap: var(--st-ui-gap);
+}
+
+:is(#task_panel, #runtime_services) .popup-content {
+    min-height: min(10em, 35dvh);
+    margin-top: 0;
+    padding-inline: 0 var(--st-ui-gap);
+}
+
+:is(#task_panel, #runtime_services) :is(.rt-heading, .rt-tools, .rt-actions, .flex-container) {
+    gap: var(--st-ui-gap);
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+:is(#task_panel, #runtime_services) h3 {
+    margin: 0;
+    margin-inline-end: auto;
+    font-size: 1.2em;
+}
+
+:is(#task_panel, #runtime_services) :is(.rt-summary, .rt-metrics, .rt-note, small, pre) {
+    color: var(--st-ui-muted);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.92em;
+}
+
+:is(#task_panel, #runtime_services) :is(.rt-card, fieldset, .popup-content > section) {
+    min-inline-size: 0;
+    margin: 0 0 var(--st-ui-gap);
+    padding: calc(1.5 * var(--st-ui-gap));
+    border: 1px solid var(--st-ui-line);
+    border-radius: var(--st-ui-radius);
+    background-color: var(--st-ui-wash);
+}
+
+:is(#task_panel, #runtime_services) :is(.rt-warning, .popup-body > strong) {
+    border-inline-start: 3px solid var(--st-ui-accent);
+    padding-inline-start: var(--st-ui-gap);
+    font-weight: 600;
+}
+
+:is(#task_panel, #runtime_services) .rt-state {
+    --st-ui-tone: var(--SmartThemeEmColor);
+    padding: 0.12em 0.55em;
+    border-radius: var(--st-ui-radius);
+    background-color: color-mix(in srgb, var(--st-ui-tone) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--st-ui-tone) 50%, transparent);
+    font-weight: 600;
+}
+
+:is(#task_panel, #runtime_services) .rt-state[data-tone="attention"] {
+    --st-ui-tone: var(--SmartThemeQuoteColor);
+}
+
+:is(#task_panel, #runtime_services) .rt-state[data-tone="active"] {
+    --st-ui-tone: var(--SmartThemeBodyColor);
+}
+
+:is(#task_panel, #runtime_services) .rt-state[data-tone="done"] {
+    --st-ui-tone: var(--SmartThemeUnderlineColor);
+}
+
+:is(#task_panel, #runtime_services) :is(summary, button) {
+    cursor: pointer;
+    padding: 0.4em 0.7em;
+    max-width: 100%;
+    white-space: normal;
+}
+
+:is(#task_panel, #runtime_services) button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+:is(#task_panel, #runtime_services) :is(.rt-heading, .rt-tools, .rt-actions) {
+    display: flex;
+    justify-content: flex-start;
+}
+
+:is(#task_panel, #runtime_services) .rt-heading > strong {
+    flex: 1 1 8em;
+    min-width: 0;
+}
+
+:is(#task_panel, #runtime_services) .rt-heading {
+    border-bottom: 1px solid var(--st-ui-line);
+    padding-bottom: var(--st-ui-gap);
+    margin-bottom: var(--st-ui-gap);
+}
+
+#task_panel .rt-tools .rt-summary {
+    margin-inline-start: auto;
+}
+
+#task_panel .rt-actions {
+    justify-content: center;
+}
+
+#task_panel .rt-actions[hidden] {
+    display: none;
+}
+
+@media (max-width: 360px) {
+    #task_panel .popup-body > .rt-heading h3 {
+        flex-basis: 100%;
+    }
+}
+
+@media (max-height: 650px) {
+    #task_panel .popup-body > .popup-content {
+        overflow-y: visible;
+        flex-shrink: 0;
+        min-height: 0;
+    }
+}
+
+#task_panel .rt-heading .rt-state[data-tone="attention"] {
+    border-inline-start-width: 3px;
+}
+
+#task_panel .rt-card > div + div {
+    margin-top: calc(var(--st-ui-gap) / 2);
+}
+
+#task_panel .rt-card .rt-heading {
+    margin-bottom: 0;
+}
+
+#task_panel .rt-tools {
+    border-radius: var(--st-ui-radius);
+    background-color: var(--st-ui-wash);
+    padding: calc(var(--st-ui-gap) / 2);
+}
+
+#task_panel .rt-tools button[aria-pressed="true"] {
+    border-color: var(--st-ui-accent);
+    background-color: var(--st-ui-highlight);
+    box-shadow: inset 0 -2px var(--st-ui-accent);
+}
+
+#task_panel details {
+    min-width: 0;
+    border-top: 1px solid var(--st-ui-line);
+}
+
+#task_panel :is(pre, details p) {
+    margin: var(--st-ui-gap);
+    text-align: start;
+    overflow-wrap: anywhere;
+}
+
+#task_panel summary:is(:hover, :focus-visible),
+#task_panel details[open] summary {
+    background-color: var(--st-ui-highlight);
+    border-radius: var(--st-ui-radius);
+}
+
+#task_panel .popup-body > :empty:not(.popup-content) {
+    display: none;
+}
+
+#runtime_services legend {
+    padding: 0 var(--st-ui-gap);
+    font-weight: bold;
+}
+
+#runtime_services .rt-summary {
+    margin-block: var(--st-ui-gap);
+}
+
+#runtime_services [role="status"]:not(:empty) {
+    border-inline-start: 3px solid var(--st-ui-accent);
+    padding-inline-start: var(--st-ui-gap);
+}
+
+@media (max-width: 600px) {
+    :root {
+        --st-ui-gap: calc(var(--mainFontSize) * 0.42);
+    }
+
+    #top-settings-holder .drawer-icon {
+        font-size: min(var(--topBarIconSize), 7vw);
+    }
+
+    :is(#task_panel, #runtime_services) {
+        padding: var(--st-ui-gap);
+    }
+
+    #task_panel .rt-tools .rt-summary {
+        flex-basis: 100%;
+        text-align: start;
+    }
+
+    :is(#task_panel, #runtime_services) .menu_button {
+        margin: 0;
+    }
+}
+
+@media (pointer: coarse) {
+    .popup-controls .menu_button,
+    :is(#task_panel, #runtime_services) :is(button, summary),
+    #options .options-content a {
+        min-height: 2.6em;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #top-settings-holder .drawer-icon,
+    .drawer-content,
+    :is(#extensions_settings, #extensions_settings2) .inline-drawer-toggle.inline-drawer-header,
+    .standoutHeader,
+    .mes_buttons .mes_button,
+    #rightSendForm > div:not(.mes_stop),
+    #leftSendForm > div,
+    .popup-controls .menu_button,
+    :is(#task_panel, #runtime_services) button {
+        transition-duration: 0.01ms;
+    }
+
+    .popup {
+        --popup-animation-speed: 0.01ms;
+    }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+    :root {
+        --st-ui-focus: 2px solid CanvasText;
+        --st-ui-muted: var(--SmartThemeBodyColor);
+    }
+}

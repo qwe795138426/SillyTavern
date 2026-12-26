@@ -42,12 +42,13 @@ function dependencies(spec, id) {
 }
 
 // Page-local resources only. Already running work must also check signal before committing.
-function createScope(id) {
+function createScope(id, changed) {
     const controller = new AbortController();
     const { signal } = controller;
     const cleanup = new Set();
     let callbackFailures = 0;
     function warn() {
+        changed();
         if (++callbackFailures === 1) console.warn('Extension service callback failed');
     }
     function safely(fn) {
@@ -66,6 +67,7 @@ function createScope(id) {
             throw new ServiceError('LIMIT', [id]);
         } else {
             cleanup.add(fn);
+            changed();
         }
     }
     function listen(bus, event, fn) {
@@ -93,6 +95,7 @@ function createScope(id) {
         signal.throwIfAborted();
         const handle = setTimeout(() => {
             cleanup.delete(cancel);
+            changed();
             if (!signal.aborted) {
                 safely(() => fn(signal));
             }
@@ -119,6 +122,26 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
     let closed = false;
     let serial = 0;
 
+    // Host-only invalidations. No service identifiers or payloads cross the boundary.
+    const observers = new Set();
+    let queued = false;
+    function changed() {
+        if (closed || queued || !observers.size) return;
+        queued = true;
+        queueMicrotask(() => {
+            queued = false;
+            for (const update of [...observers]) {
+                if (!observers.has(update)) continue;
+                try { update(); } catch { /* Rendering must not affect a service. */ }
+            }
+        });
+    }
+    function observe(update) {
+        checkOpen();
+        observers.add(update);
+        return () => observers.delete(update);
+    }
+
     function checkOpen() {
         if (closed) {
             throw new ServiceError('CLOSED', []);
@@ -136,6 +159,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
             }
         }
         roots.forEach(visit);
+        changed();
         const scopes = [];
         for (const entry of affected) {
             entry.generation++;
@@ -179,6 +203,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         if (entries.has(id)) throw new ServiceError('DUPLICATE', [id]);
         if (entries.size >= serviceLimits.registrations) throw new ServiceError('LIMIT', [id]);
         entries.set(id, entry);
+        changed();
         return () => {
             if (entries.get(id) !== entry) return;
             entries.delete(id);
@@ -230,7 +255,8 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         const { id } = entry;
         // A different plan may have exhausted the budget while a dependency was starting.
         if (entry.failures >= maxFailures) throw new ServiceError('RESTART_LIMIT', [id]);
-        const scope = entry.scope = createScope(id);
+        const scope = entry.scope = createScope(id, changed);
+        changed();
         const { signal } = scope.resources;
         const required = new Map();
         const optional = new Map();
@@ -267,20 +293,24 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
                     signal.throwIfAborted();
                     if (entry.calls >= serviceLimits.calls) throw new ServiceError('LIMIT', [id]);
                     entry.calls++;
+                    changed();
                     try {
                         const result = await handler(...args);
                         signal.throwIfAborted();
                         return result;
                     } finally {
                         entry.calls--;
+                        changed();
                     }
                 },
             });
             entry.pending = null;
+            changed();
             return entry.handle;
         }).catch(error => {
             signal.throwIfAborted();
             entry.failures++;
+            changed();
             entry.scope = entry.pending = null;
             scope.stop();
             throw error === timeout ? timeout : new ServiceError('ACTIVATION', [id]);
@@ -297,6 +327,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         let detach;
         const cancelled = new Promise((_, reject) => {
             root.entry.waiters.add(reject);
+            changed();
             detach = () => root.entry.waiters.delete(reject);
         });
         try {
@@ -310,6 +341,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
             return root.entry.handle;
         } finally {
             detach();
+            changed();
         }
     }
 
@@ -337,6 +369,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         checkOpen();
         const entry = [...entries.values()].find(item => item.key === key);
         if (!entry || disabled.has(entry.owner)) throw new ServiceError('DISABLED', []);
+        changed();
         if (action === 'stop') {
             entry.stopped = true;
             if (entry.decision === 'allowed') entry.decision = 'revoked';
@@ -363,7 +396,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         }
     }
     return {
-        diagnostics, manage, failureReason: error => failures.get(error),
+        diagnostics, manage, observe, failureReason: error => failures.get(error),
         api: Object.freeze({ version: 1, list, register, resolve }),
         disable(owner) {
             disabled.add(owner);
@@ -375,6 +408,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         },
         enable(owner) {
             if (disabled.delete(owner)) {
+                changed();
                 for (const entry of owned(owner)) entry.failures = 0;
             }
         },
@@ -386,6 +420,7 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
         },
         close() {
             closed = true;
+            observers.clear();
             invalidate([...entries.values()]);
             entries.clear();
             disabled.clear();
@@ -414,26 +449,57 @@ export function mountServiceCenter(host) {
     const dialog = element('dialog', '');
     dialog.id = 'runtime_services';
     dialog.setAttribute('aria-label', '运行时服务管理');
+    dialog.addEventListener('keydown', event => event.stopPropagation());
     const rows = element('div', '');
+    const summary = element('div', '');
+    summary.className = 'rt-summary';
+    let unsubscribe;
+    let previous;
+    const metrics = new Map();
+    function updateMetrics(item) {
+        const node = metrics.get(item.key);
+        const text = `在途 ${item.calls} · 等待启动 ${item.waiting} · 登记资源 ${item.resources}/${serviceLimits.resources} · 连续启动失败 ${item.failures}/${maxFailures} · 本次运行回调失败 ${item.callbackFailures}`;
+        if (node.textContent !== text) node.textContent = text;
+    }
     let operationId = 0;
     const notice = element('p', '');
     notice.setAttribute('role', 'status');
     function render() {
         if (!dialog.isConnected) return;
         const services = host.diagnostics();
+        // Call counters change frequently. Preserve focused controls and scroll
+        // position unless the lifecycle actually changes the available actions.
+        const signature = services.map(item => [item.key, item.state, item.decision].join(':')).join('|');
+        const totals = '本页 ' + services.length + ' 项服务 · 运行中 ' + services.filter(item => item.state === 'active').length
+            + ' · 在途 ' + services.reduce((sum, item) => sum + item.calls, 0);
+        if (summary.textContent !== totals) summary.textContent = totals;
+        if (signature === previous) return services.forEach(updateMetrics);
+        metrics.clear();
+        const focused = document.activeElement;
+        const focusKey = rows.contains(focused) ? focused.dataset.service : undefined;
+        const focusAction = focused?.dataset?.action;
         rows.replaceChildren();
         if (!services.length) rows.append('本页暂无已登记的服务。');
         for (const item of services) {
             const row = element('fieldset', '');
             const gated = item.decision !== 'trusted';
             const name = gated ? 'Anima 自动状态 v1' : `页内服务 #${item.key}`;
-            row.append(element('legend', `${name} · ${states[item.state]} · ${decisions[item.decision]}`));
+            const legend = element('legend', name + ' ');
+            const badge = element('span', states[item.state]);
+            badge.className = 'rt-state';
+            badge.dataset.tone = item.state === 'failed' ? 'attention' : item.state === 'active' ? 'done' : 'active';
+            legend.append(badge);
+            row.append(legend, element('strong', decisions[item.decision]));
             if (gated) row.append(element('p', '允许本页自动读取当前聊天和角色状态，联网调用已配置的模型，写入聊天变量和世界书。切换聊天后授权仍有效，可能产生费用。'));
-            row.append(element('p', `在途 ${item.calls} · 等待启动 ${item.waiting} · 登记资源 ${item.resources}/${serviceLimits.resources} · 连续启动失败 ${item.failures}/${maxFailures} · 本次运行回调失败 ${item.callbackFailures}`));
+            const counts = element('p', '');
+            counts.className = 'rt-metrics';
+            metrics.set(item.key, counts);
+            updateMetrics(item);
+            row.append(counts);
             const controls = element('div', '');
-            controls.className = 'flex-container';
+            controls.className = 'flex-container rt-actions';
             function add(action) {
-                controls.append(button(action, actions[action], async () => {
+                const control = button(action, actions[action], async () => {
                     const current = ++operationId;
                     const ownsScope = captureRuntimeScope();
                     notice.textContent = '';
@@ -449,7 +515,9 @@ export function mountServiceCenter(host) {
                         if (current === operationId) notice.textContent = reason === 'pending' ? '等待依赖服务授权' : failure?.text ?? '操作失败';
                     }
                     render();
-                }));
+                });
+                control.dataset.service = String(item.key);
+                controls.append(control);
             }
             if (item.state === 'stopped') add('enable');
             else if (item.state !== 'disabled') {
@@ -465,16 +533,37 @@ export function mountServiceCenter(host) {
             row.append(controls);
             rows.append(row);
         }
+        previous = signature;
+        if (focusKey) {
+            const buttons = [...rows.querySelectorAll('button')].filter(node => node.dataset.service === focusKey);
+            (buttons.find(node => node.dataset.action === focusAction) ?? dialog.querySelector('[data-action="close"]'))?.focus({ preventScroll: true });
+        }
     }
     const open = button('services', '运行时服务（实验）', () => {
+        if (dialog.open || !dialog.isConnected) return;
+        notice.textContent = '';
         render();
         dialog.showModal();
+        unsubscribe?.();
+        unsubscribe = host.observe?.(() => { if (dialog.open) render(); });
     });
-    dialog.append(element('h3', '运行时服务管理'), element('p', '仅限本页。传统同页扩展可直接使用旧接口。撤销无法收回已发出的请求，请核对回执和用量。'),
-        rows, notice, button('refresh', '刷新状态', render), button('close', '关闭', () => dialog.close()));
+    open.id = 'runtime_services_open';
+    open.setAttribute('aria-haspopup', 'dialog');
+    dialog.addEventListener('close', () => {
+        if (dialog.open) return;
+        unsubscribe?.();
+        unsubscribe = undefined;
+    });
+    const tools = element('div', '');
+    tools.className = 'rt-heading';
+    tools.append(element('h3', '运行时服务管理'), button('refresh', '刷新状态', render), button('close', '关闭', () => dialog.close()));
+    const note = element('p', '仅限本页。传统同页扩展可直接使用旧接口。撤销无法收回已发出的请求，请核对回执和用量。');
+    note.className = 'rt-note';
+    dialog.append(tools, summary, note, notice, rows);
     (document.getElementById('extensions_settings') ?? document.body).prepend(open);
     document.body.append(dialog);
     return () => {
+        unsubscribe?.();
         dialog.close();
         dialog.remove();
         open.remove();
