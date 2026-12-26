@@ -293,6 +293,58 @@ test('panel cancellation and list failures stay separate; a hidden late rejectio
     assert.equal(p.calls.filter(item => item.body.action === 'cancel').length, 1);
 });
 
+for (const mode of ['foreground', 'background', 'closed', 'wrong job', 'refused', 'running', 'cancel', 'changed before', 'changed after']) test('502 review: ' + mode, async t => {
+    const p = page();
+    let reviewed = 0;
+    const id = ['foreground', 'cancel'].includes(mode) ? undefined : 'job-1';
+    const ticket = { avatar: 'A.png', file: 'a', version: 'v1', id, valid: () => mode !== 'changed after' || p.calls.length < 4, acknowledge() { reviewed++; return true; } };
+    t.after(p.initTaskPanel(() => ({}), undefined, { gatewayReview: () => ticket }));
+    p.entry.click();
+    const rows = list('a');
+    rows.tasks[0].generation = { state: 'failed', phase: 'unknown', reviewKey: 'server-key' };
+    p.calls[0].answer(id ? rows : { tasks: [], more: false });
+    await tick();
+    assert.equal(p.calls.length, 1);
+    if (mode === 'cancel') p.window.confirm = () => false;
+    const button = p.find(id ? '已核对用量' : '核对本页 502');
+    button.click();
+    button.click();
+    if (mode === 'cancel') {
+        assert.equal(p.calls.length, 1);
+        assert.equal(reviewed, 0);
+        return;
+    }
+    if (id) {
+        assert.equal(p.calls[1].body.action, 'status');
+        p.calls[1].answer({ state: 'failed', phase: 'unknown', id: mode === 'changed before' ? 'other' : id });
+        await tick();
+        if (mode === 'changed before') {
+            assert.deepEqual(p.calls.map(c => c.body.action), ['list', 'status', 'list']);
+            assert.equal(reviewed, 0);
+            return;
+        }
+        assert.equal(p.calls[2].body.action, 'review');
+        if (mode === 'refused') {
+            p.calls[2].resolve(new TaskResponse('', { status: 409 }));
+            await tick();
+            assert.equal(reviewed, 0);
+            assert.deepEqual(p.calls.map(c => c.body.action), ['list', 'status', 'review', 'list']);
+            return;
+        }
+        p.calls[2].answer({ state: 'reviewed' });
+        await tick();
+    }
+    const check = p.calls.at(-1);
+    assert.equal(check.body.action, 'status');
+    assert.equal(check.body.id, id);
+    if (mode === 'closed') p.find('关闭').click();
+    check.answer(id ? { state: mode === 'running' ? 'running' : 'failed', phase: 'unknown', id: mode === 'wrong job' ? 'job-2' : id } : { state: 'none' });
+    await tick();
+    assert.equal(reviewed, Number(['foreground', 'background'].includes(mode)));
+    assert.equal(p.calls.filter(c => c.body.action === 'status').length, id ? 2 : 1);
+    assert.ok(p.calls.every(c => ['status', 'list', 'review'].includes(c.body.action)));
+});
+
 test('an explicit review rejection remains visible after the follow-up list and is not replayed', async () => {
     const p = page();
     p.init();

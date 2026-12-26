@@ -772,7 +772,9 @@ function generationNotice(message, draft = '') {
 }
 
 function unknownGeneration() {
-    generationNotice('酒馆生成请求结果未知，可能已经计费。请核对聊天、任务记录和用量，勿重复发送。Anima 自动状态另行记录。');
+    generationNotice(unknownTurns.review()
+        ? '生成返回 HTTP 502，可能已计费。请到「任务管理」核对后再手动生成。'
+        : '酒馆生成请求结果未知，可能已经计费。请核对聊天、任务记录和用量，勿重复发送。Anima 自动状态另行记录。');
 }
 
 export async function fetchGeneration(url, options) {
@@ -814,7 +816,12 @@ export async function fetchGeneration(url, options) {
         // Legacy adapters may wrap upstream failures in HTTP 200 or 400.
         // A maintenance refusal before dispatch carries no result marker.
         if (turn && (response.status === 502 || response.headers.get('X-ST-Generation-Result') === 'unknown')) {
-            unknownTurns.add(turn);
+            try {
+                unknownTurns.add(turn, response.status, options.headers, ownsScope);
+            } catch {
+                // A missing snapshot must not mask the original HTTP failure.
+                unknownTurns.add(turn);
+            }
             if (response.status < 500 || response.status === 503) {
                 let handled = false;
                 try { handled = (!response.ok || options.handlesUnknownResult) && options.onGuardFailure?.('unknown') === true; } catch { /* Keep the guard notice. */ }
@@ -946,6 +953,7 @@ async function firstLoadInit() {
     initBackgroundGeneration();
     initTaskPanel(getRequestHeaders, pageBus.api, {
         scope: () => accountsEnabled && !currentUser?.handle ? undefined : JSON.stringify([currentUser?.handle, token, chatLoadGeneration, chatLoadCount, selected_group, !selected_group && characters[this_chid]?.avatar, getCurrentChatId()]),
+        gatewayReview: () => unknownTurns.review(),
     });
     eventSource.on(event_types.CHAT_CHANGED, () => invalidateRuntimeScope());
     await eventSource.emit(event_types.APP_READY);
@@ -6507,6 +6515,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         return Object.defineProperty(new String(getMessage), 'messageChunk', { value: messageChunk });
     }
 
+    function reviewHint() {
+        return unknownTurns.review?.() ? ' 请到「任务管理」核对 502 后手动生成。' : '';
+    }
+
     function notifyFailure(reason, error) {
         if (!ownsScope()) return;
         const refused = guardReason === 'maintenance' || guardReason === 'protocol';
@@ -6515,7 +6527,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             reason: refused ? guardReason : reason, response: modelResponse, error,
             outcome: preflightFailed ? 'not_sent' : refused ? 'rejected' : modelResponse || guardReason ? 'unknown' : 'unconfirmed',
         });
-        generationNotice(item?.text ?? '生成未正常完成，请先核对已保存的消息和用量。', textareaText);
+        generationNotice((item?.text ?? '生成未正常完成，请先核对已保存的消息和用量。') + reviewHint(), textareaText);
     }
 
     /**
@@ -6538,7 +6550,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             if (background && refusal.save) finishBackground(background.id);
             if (ownsScope()) generationNotice(refusal.message, textareaText);
         } else if (ownsScope() && !generationController.signal.aborted && !ownerProcessor?.abortController.signal.aborted && (chatFailure || modelResponse || guardReason || textareaText)) {
-            if (chatFailure) generationNotice(chatFailure, textareaText);
+            if (chatFailure) generationNotice(chatFailure + reviewHint(), textareaText);
             else notifyFailure(responseReason ?? guardReason ?? 'failed', exception);
         } else if (ownsScope() && textareaText) {
             generationNotice('生成已停止，请核对已保存的消息和用量。', textareaText);
@@ -6829,9 +6841,53 @@ export function removeMacros(str) {
 // Keep the local row (including attachments) until the user reopens the chat.
 // A lost acknowledgement may already have committed it. Never append it twice.
 const unconfirmedMessages = new WeakSet();
-// Keep incomplete drafts saveable, but stop a fresh ID or adapter from
-// retrying an uncertain paid turn until the user checks and reloads history.
-const unknownTurns = new WeakSet();
+// Keep incomplete drafts saveable. Only a completed HTTP 502 response has
+// a page-local review action; network loss and interrupted streams stay locked.
+function createTurnGuard() {
+    const blocked = new WeakMap();
+    return {
+        has: turn => blocked.has(turn),
+        add(turn, status, headers, ownsScope) {
+            const duplicate = blocked.has(turn);
+            blocked.set(turn, null);
+            if (duplicate || status !== 502 || !ownsScope?.() || chat.at(-1) !== turn) return;
+            const intent = JSON.parse(decodeURIComponent(headers['X-ST-Generation']));
+            if (intent.mode !== 'chat' || !intent.version || !intent.avatar || !intent.file) return;
+            const owns = captureGenerationTarget();
+            const sameLoad = captureChatSession('load');
+            const { avatar, file, version } = intent;
+            const { mes, swipe_id: swipe } = turn;
+            const count = chat.length;
+            const background = headers['X-ST-Background'];
+            const id = background && JSON.parse(decodeURIComponent(background)).id;
+            if (background && !id) return;
+            const ticket = {
+                avatar, file, version, id, snapshot: chatSnapshot(chat, chat_metadata),
+                current: () => ownsScope() && owns() && sameLoad() && blocked.get(turn) === ticket
+                    && chat.length === count && chat.at(-1) === turn && turn.mes === mes && turn.swipe_id === swipe
+                    && getChatVersion(avatar, file) === version,
+            };
+            blocked.set(turn, ticket);
+        },
+        review() {
+            const turn = chat.at(-1);
+            const ticket = blocked.get(turn);
+            if (!ticket?.current()) return;
+            const { avatar, file, version, id } = ticket;
+            function valid() {
+                const session = ChatSaveDeadline.current();
+                return ticket.current() && session && !session.pending && !session.saveUnknown && !session.loading
+                    && !isChatSaving && !isChatLoading && !chatLoadFailed && !areChatSavesPaused
+                    && this_edit_mes_id === undefined && !is_delete_mode && !isGenerating() && !backgroundPending()
+                    && !chat.some(row => unconfirmedMessages.has(row) || (row !== turn && blocked.has(row)))
+                    && ticket.snapshot === chatSnapshot(chat, chat_metadata);
+            }
+            // This never updates the server receipt or dispatches a request.
+            return { avatar, file, version, id, valid, acknowledge: () => valid() && blocked.delete(turn) };
+        },
+    };
+}
+const unknownTurns = createTurnGuard();
 
 export function hasUnconfirmedGeneration() {
     const session = ChatSaveDeadline.current();

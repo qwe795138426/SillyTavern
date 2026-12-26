@@ -102,9 +102,9 @@ let taskMenu;
 /**
  * @param {Function} getRequestHeaders Header factory for this session
  * @param {object} [bus] Built-in page bus
- * @param {{scope?: () => string|undefined}} [options] Account and chat ownership key
+ * @param {{scope?: () => string|undefined, gatewayReview?: Function}} [options] Account and chat ownership key and local review snapshot
  */
-export function initTaskPanel(getRequestHeaders, bus, { scope } = {}) {
+export function initTaskPanel(getRequestHeaders, bus, { scope, gatewayReview } = {}) {
     function ownership() {
         try {
             if (scope) {
@@ -132,7 +132,7 @@ export function initTaskPanel(getRequestHeaders, bus, { scope } = {}) {
     };
     const history = [];
     const listeners = new Set();
-    const polling = { stopped: false, owner: ownership(), denied: false };
+    const polling = { stopped: false, owner: ownership(), denied: false, gatewayReview };
     function checkOwner() {
         const current = ownership();
         if (current !== polling.owner || current === undefined) {
@@ -248,7 +248,8 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     pages.append(previous, index, next);
     pages.hidden = true;
     tools.append(overview);
-    body.append(controls, tools, notice, stale, empty, list, pages,
+    const gateway = element('div', '', 'rt-warning');
+    body.append(controls, tools, notice, stale, gateway, empty, list, pages,
         element('small', '每个聊天仅显示最近记录。取消无法保证停止供应商计费。', 'rt-note'));
     const errors = element('details');
     const summary = element('summary', '本页错误（最近 32 条）');
@@ -301,6 +302,7 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
         rows = undefined;
         stale.hidden = true;
         list.replaceChildren();
+        gateway.replaceChildren();
         empty.hidden = true;
         overview.textContent = log.textContent = index.textContent = '';
         more = false;
@@ -378,10 +380,28 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
         void refresh();
     }
 
+    // Reviewing a server record alone does not identify this tab's request.
+    async function checkGateway(ticket, signal, active) {
+        if (!active() || !ticket.valid()) return false;
+        const { avatar, file, version, id } = ticket;
+        const response = await fetch('/api/background-generation', {
+            method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ avatar, file, id, action: 'status' }),
+            cache: 'no-store', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+        });
+        if (!response.ok || response.headers.get('X-ST-Chat-Version') !== version) return false;
+        const status = await response.json();
+        if (id && (status.id !== id || status.state !== 'failed' || status.phase !== 'unknown')) return false;
+        if (!id && !['none', 'failed', 'saved', 'cancelled'].includes(status.state)) return false;
+        return active() && ticket.valid();
+    }
+
     // A row is valid for exactly one successful render. Detached handlers and
     // even a confirmation that outlives its view cannot submit a command.
     async function act(view, task, action, prompt) {
         const allowed = () => current() && !controller && rows === view && !view.stale;
+        const ticket = view.ticket;
+        const linked = action === 'review' && ticket?.id && ticket.avatar === task.avatar && ticket.file === task.file;
+        if (linked) prompt += ' 同时核对本页 502。再次生成可能重复计费。';
         if (!allowed() || !window.confirm(prompt) || !allowed()) return;
         clock.cancel();
         controller = new AbortController();
@@ -391,7 +411,15 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
         controlsBusy(true);
         let response, failure;
         try {
-            if (action === 'recover') {
+            if (linked && !await checkGateway(ticket, signal, active).catch(() => false)) {
+                if (active()) message = '未能确认原任务和聊天版本，未提交核对。请刷新任务列表。';
+                return;
+            }
+            if (action === 'gateway') {
+                const ok = await checkGateway(ticket, signal, active).catch(() => false) && active() && ticket.acknowledge();
+                if (!active()) return;
+                message = ok ? '已核对 502。未重发，请手动生成。' : '无法确认原聊天和任务状态，仍暂停生成。请核对后刷新任务列表。';
+            } else if (action === 'recover') {
                 const { recoverAnimaStatus } = await import('./background-generation.js');
                 if (!active()) return;
                 const ok = await recoverAnimaStatus(task, { onFailure: item => { failure = item; } });
@@ -414,6 +442,11 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
                 if (!active()) return;
                 if (result?.state !== (action === 'cancel' ? 'cancelled' : 'reviewed')) throw Error('Invalid task acknowledgement');
                 message = action === 'cancel' ? '已取消生成。' : '已记录人工核对。';
+                if (linked) {
+                    const ok = await checkGateway(ticket, signal, active).catch(() => false) && active() && ticket.acknowledge();
+                    if (!active()) return;
+                    message = ok ? '已核对 502。未重发，请手动生成。' : '已核对后台用量。本页状态仍待核对，未重发。';
+                }
             }
         } catch (error) {
             if (!active()) return;
@@ -460,7 +493,18 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
                 return [new Date(item.start).toLocaleTimeString(), '#' + item.id, labels[item.kind], status, (item.elapsed ?? Date.now() - item.start) + 'ms', ...steps].join(' · ');
             }).join('\n') || '暂无记录';
             const focusedKey = list.contains(document.activeElement) && document.activeElement.value;
-            const view = { stale: false };
+            const view = { stale: false, ticket: polling.gatewayReview?.() };
+            gateway.replaceChildren();
+            const ticket = view.ticket;
+            if (ticket) {
+                const job = result.tasks.find(task => task.avatar === ticket.avatar && task.file === ticket.file)?.generation;
+                if (ticket.id && (!job || job.reviewKey || job.phase !== 'unknown' || job.state !== 'failed')) {
+                    gateway.append(element('span', '当前聊天返回 HTTP 502，可能已计费。请先在对应后台任务中核对用量。'));
+                } else {
+                    gateway.append(element('span', '当前聊天返回 HTTP 502，可能已计费。核对聊天和用量后可手动生成。'),
+                        button('核对本页 502', () => act(view, null, 'gateway', '确认已核对当前聊天、后台任务和供应商用量？再次生成可能重复计费。本次仅确认，不会发送模型请求。')));
+                }
+            }
             list.replaceChildren(...result.tasks.map(task => taskRow(task,
                 task => act(view, task, 'cancel', `取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`),
                 task => act(view, task, 'review', `确认已核对 ${task.avatar} / ${task.file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`),
@@ -492,6 +536,7 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
             } else if (plan?.retain && rows) {
                 rows.stale = true;
                 stale.hidden = false;
+                gateway.replaceChildren();
                 for (const node of list.querySelectorAll('button')) node.disabled = true;
                 plan.markStale();
             } else {

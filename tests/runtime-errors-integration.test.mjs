@@ -324,20 +324,54 @@ test('registered status macro never exposes malicious exceptions in HTML or diag
 // Exercise the real nested handlers, including the draft recovery and cleanup branches.
 const script = read('../public/script');
 const generate = parse(script, { sourceType: 'module', ecmaVersion: 'latest' }).body.map(n => n.declaration ?? n).find(n => n.id?.name === 'Generate');
-const handlers = generate.body.body.filter(n => n.declarations?.[0].id.name === 'ownsScope' || ['notifyFailure', 'onError', 'onChatFailure'].includes(n.id?.name)).map(n => script.slice(n.start, n.end)).join('\n');
+const handlers = generate.body.body.filter(n => n.declarations?.[0].id.name === 'ownsScope' || ['reviewHint', 'notifyFailure', 'onError', 'onChatFailure'].includes(n.id?.name)).map(n => script.slice(n.start, n.end)).join('\n');
 const generationCode = declarations(script, ['GenerationRefusal', 'GenerationTargetError', 'GenerationSaveError', 'generationFailureFlags',
     'ChatSaveDeadline', 'sendGenerationRequest', 'sendStreamingRequest', 'generationNotice']) + '\n' + declarations(host('openai'), ['sendOpenAIRequest']);
 function generationPage(overrides = {}) {
     const messages = [], downloads = [], steps = [];
     const controller = new AbortController();
     const scope = { ...diagnostics, type: 'normal', main_api: 'kobold', generationController: controller, abortController: controller,
-        textareaText: 'private-input', chatFailure: undefined, ownerProcessor: null, streamingProcessor: null, modelResponse: undefined, guardReason: undefined,
+        unknownTurns: { review: noop }, textareaText: 'private-input', chatFailure: undefined, ownerProcessor: null, streamingProcessor: null, modelResponse: undefined, guardReason: undefined,
         responseReason: undefined, preflightFailed: false, background: { id: 'synthetic' }, getGenerateUrl: noop, getRequestHeaders: noop,
         finishBackground: () => steps.push('finish'), interruptedBackground: () => steps.push('interrupted'), unblockGeneration: () => steps.push('unblock'),
         toastr: { warning(text, _, options) { messages.push(text); options.onclick(); } }, download: text => downloads.push(text), ...overrides };
     const api = evaluate(scope, `${generationCode}\n${handlers}\nreturn { onError, onChatFailure, sendGenerationRequest, sendStreamingRequest, ChatSaveDeadline, GenerationTargetError };`);
     return { ...api, messages, downloads, steps, controller };
 }
+
+test('502 review is single-use and fails closed after any loss of ownership or another unknown outcome', () => {
+    for (const change of ['same', 'version', 'scope', 'load', 'swipe', 'earlier edit', 'other unknown', 'network', 'stream', 'pending', 'saveUnknown', 'background', 'replacement', 'second 502']) {
+        const turn = { mes: 'original', swipe_id: 0 };
+        const chat = [{ mes: 'before' }, turn];
+        const session = {};
+        let live = true;
+        const guard = evaluate({
+            chat, chat_metadata: {}, chatSnapshot: JSON.stringify, captureGenerationTarget: () => () => true,
+            captureChatSession: () => () => live || change !== 'load',
+            getChatVersion: () => !live && change === 'version' ? 'new' : 'v1',
+            isChatSaving: false, isChatLoading: false, chatLoadFailed: false, areChatSavesPaused: false,
+            this_edit_mes_id: undefined, is_delete_mode: false, isGenerating: () => false, unconfirmedMessages: new WeakSet(),
+            backgroundPending: () => !live && change === 'background', ChatSaveDeadline: { current: () => session },
+        }, declarations(script, ['createTurnGuard']) + '\nreturn createTurnGuard();');
+        const headers = { 'X-ST-Generation': encodeURIComponent(JSON.stringify({ mode: 'chat', avatar: 'a.png', file: 'a', version: 'v1' })) };
+        const add = () => guard.add(turn, 502, headers, () => live || change !== 'scope');
+        add();
+        const ticket = guard.review();
+        assert.ok(ticket.valid());
+        live = false;
+        if (change === 'swipe') turn.swipe_id++;
+        if (change === 'earlier edit') chat[0].mes = 'edited';
+        if (change === 'other unknown') guard.add(chat[0]);
+        if (change === 'network') guard.add(turn);
+        if (change === 'stream') guard.add(turn, 200, headers, () => true);
+        if (change === 'replacement') chat[1] = { ...turn };
+        if (change === 'second 502') add();
+        if (change === 'pending' || change === 'saveUnknown') session[change] = true;
+        assert.equal(ticket.acknowledge(), change === 'same', change);
+        assert.equal(guard.has(turn), change !== 'same', change);
+        assert.equal(ticket.acknowledge(), false, change);
+    }
+});
 
 test('generation: opaque rejections do not forge a save refusal or replace the exception or draft', () => {
     const { proxy, revoke } = Proxy.revocable({}, {});
@@ -605,7 +639,7 @@ for (const command of ['generateRawCallback', 'generateCallback']) {
                 deactivateSendButtons: () => steps.push('lock'), activateSendButtons: () => steps.push('unlock'),
                 setEphemeralStopStrings: noop, flushEphemeralStoppingStrings: () => steps.push('flush'),
             };
-            const run = evaluate(scope, `${generationCode}\n${handlers}\n${quietCode}\n${commandCode}
+            const run = evaluate({ unknownTurns: { review: noop }, ...scope }, `${generationCode}\n${handlers}\n${quietCode}\n${commandCode}
                 function Generate(type) { return sendGenerationRequest(type, { prompt: [] }, { onChatFailure }).catch(onError); }
                 return ${command};`);
             const remove = diagnostics.subscribeRuntimeErrors(() => records++);
@@ -913,7 +947,7 @@ test('text completion /gen and /genraw own response errors without logging the p
                     if (mode === 'hanging') return new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 429 });
                     return mode === 'wrapper' ? Response.json({ error: true, response: poison }) : Response.json({ message: poison }, { status: 403 });
                 } };
-            const run = evaluate(scope, `${generationCode}\n${handlers}\n${quietCode}\n${commandCode}\n${onSuccess}
+            const run = evaluate({ unknownTurns: { review: noop }, ...scope }, `${generationCode}\n${handlers}\n${quietCode}\n${commandCode}\n${onSuccess}
                 let modelResponse, responseReason;
                 function Generate(type) {
                     return sendGenerationRequest(type, {}, { onResponse(response) {
