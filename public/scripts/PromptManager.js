@@ -416,7 +416,13 @@ class PromptManager {
         this.handleCharacterReset = () => { };
 
         /** Debounced version of render */
-        this.renderDebounced = debounce(this.render.bind(this), debounce_timeout.relaxed);
+        // A debounce timer can expire during generation. A later message
+        // invalidates that waiting preview, not an explicit or live render.
+        const scheduleRender = debounce((ticket, afterTryGenerate) => this.render(afterTryGenerate, ticket), debounce_timeout.relaxed);
+        this.renderDebounced = (afterTryGenerate = true) => {
+            const ticket = this.pendingPreview = {};
+            scheduleRender(ticket, afterTryGenerate);
+        };
     }
 
 
@@ -858,14 +864,17 @@ class PromptManager {
      * Main rendering function
      *
      * @param afterTryGenerate - Whether a dry run should be attempted before rendering
+     * @param {object} [ticket] Identity of a debounced request awaiting an idle composer.
      */
-    render(afterTryGenerate = true) {
+    render(afterTryGenerate = true, ticket = undefined) {
         if (main_api !== 'openai') return;
 
         if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
         this.error = null;
 
-        waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100).then(async () => {
+        const stale = () => ticket && (ticket !== this.pendingPreview || main_api !== 'openai');
+        waitUntilCondition(() => stale() || (!is_send_press && !is_group_generating), 1024 * 1024, 100).then(async () => {
+            if (stale()) return;
             if (true === afterTryGenerate) {
                 // Executed during dry-run for determining context composition
                 this.profileStart('filling context');

@@ -56,7 +56,7 @@ function client(size = 16, warn = noop) {
     let now = 0;
     const stats = { hashes: 0, hashMs: 0, scheduled: 0, wakes: 0, writes: 0 };
     const mock = {
-        version: 'v1', generating: false,
+        version: 'v1', generating: false, csrf: 'original', headerId: 0, headers: [],
         async answer({ action }) {
             if (action === 'status') return { state: 'none' };
             if (action === 'claim') return { state: 'reserved', token: 'mock' };
@@ -74,7 +74,7 @@ function client(size = 16, warn = noop) {
             stats.hashMs += performance.now() - start;
             return hash;
         },
-        getChatVersion: () => mock.version, hasChatSaveConflict: () => false, getRequestHeaders: () => ({}),
+        getChatVersion: () => mock.version, hasChatSaveConflict: () => false, getRequestHeaders: () => ({ 'X-CSRF-Token': mock.csrf, request: ++mock.headerId }),
         accountStorage: { getItem: noop }, isGenerating: () => mock.generating,
         captureChatSession: mode => () => !mock.unloaded && (mode !== 'confirmed' || !mock.pending), syncRemoteChat: noop,
         toastr: { warning: warn, info: noop }, console: { warn }, window: { addEventListener: on },
@@ -94,7 +94,8 @@ function client(size = 16, warn = noop) {
             return id;
         },
         clearInterval: id => timers.delete(id),
-        async fetch(url, { body }) {
+        async fetch(url, { body, headers }) {
+            mock.headers.push(headers);
             const request = JSON.parse(body);
             calls.push(request);
             if (request.action === 'renew' && mock.renewError) return { ok: false, status: mock.renewError };
@@ -126,6 +127,301 @@ function client(size = 16, warn = noop) {
         },
     };
 }
+
+function recovery() {
+    const c = client();
+    c.mock.account = 'original';
+    c.installBackgroundScheduling({ getAccount: () => c.mock.account });
+    const task = { avatar: 'A.png', file: 'synthetic', plugins: [{ op, recoverUntil: 123 }] };
+    const receipt = { state: 'running', token: 'recovery', data: { hp: 7 } };
+    const answer = c.mock.answer;
+    c.mock.answer = req => req.action === 'recover' ? receipt : req.action === 'unknown' ? { state: 'unknown' } : answer(req);
+    let recover;
+    const remove = c.registerBackgroundEffect(op, () => true, () => assert.fail('paid handler'), (...args) => recover(...args));
+    const start = handler => {
+        recover = handler;
+        return { remove, result: c.recoverAnimaStatus(task) };
+    };
+    return { ...c, start, receipt, actions: () => c.calls.map(req => req.action) };
+}
+
+for (const stage of ['response', 'handler']) {
+    test(`lost registration during recovery ${stage} relinquishes only the original lease`, async () => {
+        const c = recovery();
+        const gate = Promise.withResolvers();
+        let entered = false;
+        const { remove, result } = c.start(async effect => {
+            entered = true;
+            await gate.promise;
+            assert.equal(effect.current(), false);
+            assert.throws(() => effect.prepareStatus({}));
+            return false;
+        });
+        if (stage === 'handler') await tick();
+        remove();
+        c.registerBackgroundEffect(op, () => true, () => assert.fail('replacement handler'), noop);
+        gate.resolve();
+        assert.equal(await result, false);
+        assert.equal(entered, stage === 'handler');
+        assert.deepEqual(c.actions(), ['recover', 'unknown']);
+        assert.deepEqual(c.calls[1], { ...c.calls[0], action: 'unknown', token: 'recovery' });
+        assert.deepEqual(c.mock.headers[1], c.mock.headers[0]);
+        assert.equal(c.timers.size, 0);
+    });
+}
+
+test('a failed relinquishment does not retry or replace the original recovery token', async () => {
+    const c = recovery();
+    const answer = c.mock.answer;
+    c.mock.answer = req => {
+        if (req.action === 'unknown') throw Error('lost ACK');
+        return answer(req);
+    };
+    const { result, remove } = c.start(async () => {
+        c.receipt.token = 'other';
+        remove();
+        throw Error('cancelled');
+    });
+    await assert.rejects(result, /cancelled/);
+    assert.deepEqual(c.actions(), ['recover', 'unknown']);
+    assert.equal(c.calls[1].token, 'recovery');
+    assert.equal(c.timers.size, 0);
+});
+
+for (const change of ['account', 'load', 'version', 'reply', 'target', 'credentials', 'invalid token', 'stale token', 'rotated token', 'pending save']) {
+    test(`recovery stops without a write or settlement after ${change}`, async () => {
+        const c = recovery();
+        if (change === 'invalid token') c.receipt.token = {};
+        const check = change === 'stale token' || change === 'rotated token';
+        if (check) {
+            const answer = c.mock.answer;
+            const receipt = change === 'stale token' ? { state: 'stale' } : { state: 'running', token: 'other' };
+            c.mock.answer = req => req.action === 'check' ? receipt : answer(req);
+        }
+        const { result } = c.start(async effect => {
+            if (check) await effect.check();
+            c.stats.writes++;
+            return true;
+        });
+        if (change === 'account') c.mock.account = 'other';
+        if (change === 'load') c.mock.unloaded = true;
+        if (change === 'version') c.mock.version = 'v2';
+        if (change === 'reply') c.chat_metadata.integrity += '!';
+        if (change === 'target') c.characters[0].chat = 'other';
+        if (change === 'credentials') c.mock.csrf = 'other';
+        if (change === 'pending save') c.mock.pending = true;
+        if (check) await assert.rejects(result, /expired/);
+        else assert.equal(await result, false);
+        assert.equal(c.stats.writes, 0);
+        assert.deepEqual(c.actions(), check ? ['recover', 'check'] : ['recover']);
+    });
+}
+
+test('recovery never falls back to unknown after a possible write or lost completion ACK', async () => {
+    for (const stage of ['save', 'done']) {
+        const c = recovery();
+        const answer = c.mock.answer;
+        c.mock.answer = req => {
+            if (req.action === 'done') throw Error('lost ACK');
+            return answer(req);
+        };
+        const { result } = c.start(async effect => {
+            if (stage === 'done') return true;
+            const patch = effect.prepareStatus({});
+            effect.last.mes = effect.last.swipes[0] = patch.message;
+            effect.last.variables = [{ anima_data: {} }];
+            assert.ok(patch.canSave());
+            throw Error('lost ACK');
+        });
+        await assert.rejects(result, /lost ACK/);
+        assert.deepEqual(c.actions(), stage === 'save' ? ['recover'] : ['recover', 'done']);
+    }
+});
+
+for (const change of ['none', 'live trigger', 'registration', 'account', 'version', 'late version', 'late account', 'no trigger', 'status only', 'unknown']) {
+    test(`recovery resumes only suppressed ordinary plugin work: ${change}`, async () => {
+        const c = recovery();
+        const summary = 'anima.summary';
+        const gate = Promise.withResolvers();
+        const run = async effect => {
+            await effect.begin();
+            c.stats.writes++;
+            return true;
+        };
+        c.registerBackgroundEffect(summary, () => true, run);
+        if (change === 'unknown') {
+            const answer = c.mock.answer;
+            c.mock.answer = req => req.action === 'claim' ? { state: 'unknown' } : answer(req);
+        }
+        if (!['live trigger', 'no trigger', 'status only'].includes(change)) c.schedule(summary);
+        const { result } = c.start(() => gate.promise);
+        await c.advance(1000);
+        if (change === 'live trigger') c.schedule(op, summary);
+        if (change === 'status only') c.schedule(op);
+        if (change === 'registration') c.registerBackgroundEffect(summary, () => true, run);
+        if (change === 'account') c.mock.account = 'other';
+        if (change === 'version') c.mock.version = 'v2';
+        assert.deepEqual(c.actions(), ['recover']);
+        gate.resolve(false);
+        assert.equal(await result, false);
+        if (change === 'late version') c.mock.version = 'v2';
+        if (change === 'late account') c.mock.account = 'other';
+        await c.advance(5000);
+        if (['late version', 'late account', 'version', 'account'].includes(change)) {
+            c.mock.account = 'original';
+            c.registerBackgroundEffect('memory.table', () => true, noop);
+            await c.advance(5000);
+        }
+        const runs = change === 'none' || change === 'live trigger';
+        assert.equal(c.stats.writes, runs ? 1 : 0);
+        assert.deepEqual(c.calls.filter(req => req.op === summary).map(req => req.action),
+            runs ? ['claim', 'start', 'done'] : change === 'unknown' ? ['claim'] : []);
+        assert.deepEqual(c.calls.filter(req => req.op === op).map(req => req.action),
+            ['account', 'version'].includes(change) ? ['recover'] : ['recover', 'unknown']);
+        assert.equal(c.timers.size, 0);
+    });
+}
+
+test('recovery does not revive a dormant queue without a pending wake', async () => {
+    const c = recovery();
+    const summary = 'anima.summary';
+    c.registerBackgroundEffect(summary, () => true, noop);
+    c.schedule(summary);
+    c.mock.version = undefined;
+    await c.advance(1000);
+    c.mock.version = 'v1';
+    const { result } = c.start(async () => false);
+    assert.equal(await result, false);
+    await c.advance(2000);
+    assert.deepEqual(c.actions(), ['recover', 'unknown']);
+});
+
+test('a distinct live trigger during recovery does not revive dormant operations', async () => {
+    const c = recovery();
+    c.registerBackgroundEffect('anima.summary', () => true, noop);
+    c.registerBackgroundEffect('memory.table', () => true, async effect => {
+        await effect.begin();
+        return true;
+    });
+    c.schedule('anima.summary');
+    c.mock.version = undefined;
+    await c.advance(1000);
+    c.mock.version = 'v1';
+    const { result } = c.start(async () => {
+        c.schedule('memory.table');
+        return false;
+    });
+    assert.equal(await result, false);
+    await c.advance(2000);
+    assert.deepEqual(c.calls.filter(req => req.action === 'claim').map(req => req.op), ['memory.table']);
+    assert.deepEqual(c.actions(), ['recover', 'unknown', 'claim', 'start', 'done']);
+});
+
+test('fresh live triggers replace an invalid recovery wake without inheriting its operations', async () => {
+    const c = recovery();
+    c.registerBackgroundEffect('anima.summary', () => true, noop);
+    c.registerBackgroundEffect('memory.table', () => true, noop);
+    c.schedule('anima.summary');
+    const { result } = c.start(async () => false);
+    assert.equal(await result, false);
+    c.mock.version = 'v2';
+    c.schedule('memory.table');
+    await c.advance(2000);
+    assert.deepEqual(c.calls.filter(req => req.action === 'claim').map(req => req.op), ['memory.table']);
+});
+
+test('a wake rejected during recovery stays discarded after the local snapshot is restored', async () => {
+    const c = recovery();
+    const gate = Promise.withResolvers();
+    let runs = 0;
+    c.registerBackgroundEffect('anima.summary', () => true, async effect => {
+        await effect.begin();
+        runs++;
+        return true;
+    });
+    c.schedule('anima.summary');
+    const { result } = c.start(() => gate.promise);
+    await tick();
+    // An inactive candidate changes local ownership but not the billing digest.
+    const swipes = c.chat.at(-1).swipes;
+    swipes.push('temporary candidate');
+    await c.advance(1000);
+    assert.equal(c.stats.wakes, 1);
+    assert.deepEqual(c.actions(), ['recover']);
+    swipes.pop();
+    gate.resolve(false);
+    assert.equal(await result, false);
+    await c.advance(2000);
+    assert.deepEqual(c.actions(), ['recover', 'unknown']);
+    c.registerBackgroundEffect('memory.table', () => true, noop);
+    await c.advance(2000);
+    assert.deepEqual(c.actions(), ['recover', 'unknown']);
+    assert.equal(runs, 0);
+    assert.equal(c.timers.size, 0);
+});
+
+for (const version of [undefined, 'v2']) {
+    test(`a wake rejected during recovery stays discarded after a ${version ? 'changed' : 'missing'} version returns`, async () => {
+        const c = recovery();
+        const gate = Promise.withResolvers();
+        let runs = 0;
+        c.registerBackgroundEffect('anima.summary', () => true, async effect => {
+            runs++;
+            await effect.begin();
+            return true;
+        });
+        c.schedule('anima.summary');
+        const { result } = c.start(() => gate.promise);
+        await tick();
+        c.mock.version = version;
+        await c.advance(1000);
+        assert.equal(c.stats.wakes, 1);
+        assert.deepEqual(c.actions(), ['recover']);
+        c.mock.version = 'v1';
+        gate.resolve(false);
+        assert.equal(await result, false);
+        await c.advance(2000);
+        c.registerBackgroundEffect('memory.table', () => true, noop);
+        await c.advance(2000);
+        assert.deepEqual(c.actions(), ['recover', 'unknown']);
+        assert.equal(runs, 0);
+        assert.equal(c.timers.size, 0);
+    });
+}
+
+test('an existing wake keeps its recovery guard until it fires', async () => {
+    const c = recovery();
+    c.registerBackgroundEffect('anima.summary', () => true, noop);
+    c.schedule('anima.summary');
+    const { result } = c.start(async () => false);
+    assert.equal(await result, false);
+    c.mock.version = 'v2';
+    await c.advance(1000);
+    c.registerBackgroundEffect('memory.table', () => true, noop);
+    await c.advance(2000);
+    assert.deepEqual(c.actions(), ['recover', 'unknown']);
+});
+
+test('recovery does not shorten an outstanding ordinary claim retry', async () => {
+    const c = recovery();
+    const summary = 'anima.summary';
+    c.registerBackgroundEffect(summary, () => true, noop);
+    const answer = c.mock.answer;
+    c.mock.answer = req => req.action !== 'claim' ? answer(req) : c.calls.length === 1
+        ? { state: 'busy', retryAfter: 3000 } : { state: 'unknown' };
+    c.schedule(summary);
+    await c.advance(1000);
+    const { result } = c.start(async () => {
+        c.schedule(summary);
+        return false;
+    });
+    assert.equal(await result, false);
+    await c.advance(3249);
+    assert.deepEqual(c.actions(), ['claim', 'recover', 'unknown']);
+    await c.advance(1);
+    assert.deepEqual(c.actions(), ['claim', 'recover', 'unknown', 'claim']);
+    assert.equal(c.timers.size, 0);
+});
 
 async function longStatus() {
     const c = client();

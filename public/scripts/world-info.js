@@ -374,9 +374,7 @@ class WorldInfoBuffer {
         const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
 
         if (matchWholeWords) {
-            const keyWords = transformedString.split(/\s+/);
-
-            if (keyWords.length > 1) {
+            if (/\s/.test(transformedString)) {
                 return haystack.includes(transformedString);
             } else {
                 // Use custom boundaries to include punctuation and other non-alphanumeric characters
@@ -4804,7 +4802,7 @@ async function getCharacterLore() {
         return [];
     }
 
-    let entries = [];
+    const entries = [];
     for (const worldName of worldsToSearch) {
         if (selected_world_info.includes(worldName)) {
             console.debug(`[WI] Character ${name}'s world ${worldName} is already activated in global world info! Skipping...`);
@@ -4823,7 +4821,7 @@ async function getCharacterLore() {
 
         const data = await loadWorldInfo(worldName);
         const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
-        entries = entries.concat(newEntries);
+        for (const entry of newEntries) entries.push(entry);
 
         if (!newEntries.length) {
             console.debug(`[WI] Character ${name}'s world ${worldName} could not be found or is empty`);
@@ -4839,11 +4837,11 @@ async function getGlobalLore() {
         return [];
     }
 
-    let entries = [];
+    const entries = [];
     for (const worldName of selected_world_info) {
         const data = await loadWorldInfo(worldName);
         const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
-        entries = entries.concat(newEntries);
+        for (const entry of newEntries) entries.push(entry);
     }
 
     console.debug(`[WI] Global world info has ${entries.length} entries`, selected_world_info);

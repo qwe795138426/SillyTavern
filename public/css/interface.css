@@ -433,6 +433,8 @@ body:not(.no-blur) #runtime_services:not(.popup)::backdrop {
 }
 
 @media (pointer: coarse) {
+    :is(#extensions_settings, #extensions_settings2) :is(.inline-drawer-toggle.inline-drawer-header, .checkbox_label, .menu_button),
+    #top-settings-holder .stcm--btn.menu_button,
     .popup-controls .menu_button,
     :is(#task_panel, #runtime_services) :is(button, summary),
     #options .options-content a {

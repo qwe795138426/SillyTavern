@@ -209,6 +209,7 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     notice.setAttribute('role', 'status');
     const list = element('div', '', 'popup-content');
     list.style.overflowWrap = 'anywhere';
+    const passiveRows = new WeakMap();
     const reload = button('刷新', () => manual(page));
     const stale = element('strong', '列表已过期，请勿按旧状态操作。');
     stale.setAttribute('data-i18n', stale.textContent);
@@ -487,11 +488,12 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
             const { result } = response;
             if (!result) throw response.error ?? Error('Task read unavailable');
             const labels = { status: 'Anima 状态', summary: 'Anima 总结', aux: '辅助接口', retrieval: 'Anima 检索', generation: '酒馆生成', embedding: '向量', rerank: '重排', upstream: '上游' };
-            log.textContent = (result.requests ?? []).map(item => {
+            const trace = (result.requests ?? []).map(item => {
                 const status = item.closed ? '连接已断开' : item.code ? 'HTTP ' + item.code : '等待响应';
                 const steps = item.steps.map(step => [labels[step.stage], step.code || '连接异常', step.elapsed + 'ms'].join(' '));
                 return [new Date(item.start).toLocaleTimeString(), '#' + item.id, labels[item.kind], status, (item.elapsed ?? Date.now() - item.start) + 'ms', ...steps].join(' · ');
             }).join('\n') || '暂无记录';
+            if (log.textContent !== trace) log.textContent = trace;
             const focusedKey = list.contains(document.activeElement) && document.activeElement.value;
             const view = { stale: false, ticket: polling.gatewayReview?.() };
             gateway.replaceChildren();
@@ -505,11 +507,25 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
                         button('核对本页 502', () => act(view, null, 'gateway', '确认已核对当前聊天、后台任务和供应商用量？再次生成可能重复计费。本次仅确认，不会发送模型请求。')));
                 }
             }
-            list.replaceChildren(...result.tasks.map(task => taskRow(task,
-                task => act(view, task, 'cancel', `取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`),
-                task => act(view, task, 'review', `确认已核对 ${task.avatar} / ${task.file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`),
-                task => act(view, task, 'recover', '确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。'))));
-            const cards = [...list.children];
+            // Reuse only inert rows in this page's previous confirmed view. A
+            // button must always close over the new view, even for identical data.
+            const signatures = result.tasks.map(task => {
+                if (task.generation?.cancelKey || task.generation?.reviewKey || task.plugins.some(plugin => plugin.recoverUntil)) return;
+                const key = JSON.stringify(task);
+                if (key.length <= 4096) return key;
+            });
+            const cards = result.tasks.map((task, i) => {
+                const key = signatures[i];
+                const previous = list.children[i];
+                if (key && rows && !rows.stale && passiveRows.get(previous) === key) return previous;
+                const card = taskRow(task,
+                    task => act(view, task, 'cancel', `取消 ${task.avatar} / ${task.file} 的生成？已发送的请求可能继续计费。`),
+                    task => act(view, task, 'review', `确认已核对 ${task.avatar} / ${task.file} 的回复和模型用量？确认后允许手动生成，不会自动重发。`),
+                    task => act(view, task, 'recover', '确认将状态写回原聊天？关页结果会先在本页校验，恢复不会调用模型。'));
+                if (key) passiveRows.set(card, key);
+                return card;
+            });
+            if (list.children.length !== cards.length || cards.some((node, i) => node !== list.children[i])) list.replaceChildren(...cards);
             overview.textContent = `本页 ${cards.length} · 进行中 ${cards.filter(node => node.taskActive).length} · 需关注 ${cards.filter(node => node.taskAttention).length}`;
             applyFilter();
             if (focusedKey) [...list.querySelectorAll('button')].find(node => node.value === focusedKey)?.focus({ preventScroll: true });

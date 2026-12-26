@@ -72,6 +72,22 @@ export function reconstruct(source, file, stage) {
         assert.equal(source.match(pattern)?.length ?? 0, 1, `${file}: expected exactly one ${pattern}`);
         source = source.replace(pattern, replacement);
     }
+    // Undo the linear book accumulation and allocation-free word check
+    // before verifying the original controls. Keep both SHA checks intact.
+    if (file === 'public/scripts/world-info.js' || file === 'src/function/worldinfo.ts') {
+        edit(/^( +)if \(\/\\s\/\.test\(transformedString\)\) \{/gm,
+            '$1const keyWords = transformedString.split(/\\s+/);\n\n$1if (keyWords.length > 1) {');
+        if (file === 'public/scripts/world-info.js') {
+            for (const name of ['worldsToSearch', 'selected_world_info']) {
+                edit(new RegExp('const entries = \\[\\];\\n    for \\(const worldName of ' + name + '\\)', 'g'),
+                    'let entries = [];\n    for (const worldName of ' + name + ')');
+            }
+            source = source.replaceAll('for (const entry of newEntries) entries.push(entry);', 'entries = entries.concat(newEntries);');
+        } else {
+            edit(/const results: WorldInfoEntry\[\] = \[\];/g, 'let results: WorldInfoEntry[] = [];');
+            edit(/for \(const entry of worldInfo\) results.push\(entry\);/g, 'results = results.concat(worldInfo);');
+        }
+    }
     control.removeSharingAndPrefix?.(edit);
     assert.equal(sha256(source), control.integrated, `${file}: integrated control mismatch; check SCAN-BASELINE.md`);
     if (stage === 'original') {

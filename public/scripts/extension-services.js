@@ -265,14 +265,15 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
             const other = entries.get(key);
             if (other?.handle && accepted.includes(other.version)) optional.set(key, other.handle);
         }
-        let timer;
+        let timer, onAbort;
         const timeout = new ServiceError('ACTIVATION_TIMEOUT', [id]);
         const cancelled = new Promise((_, reject) => {
             timer = setTimeout(() => reject(timeout), activationTimeout);
-            signal.addEventListener('abort', () => {
+            onAbort = () => {
                 clearTimeout(timer);
                 reject(signal.reason);
-            }, { once: true });
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
         });
         const activation = Promise.resolve().then(() => {
             signal.throwIfAborted();
@@ -314,7 +315,10 @@ export function createExtensionServices(canRegister = () => true, bus = undefine
             entry.scope = entry.pending = null;
             scope.stop();
             throw error === timeout ? timeout : new ServiceError('ACTIVATION', [id]);
-        }).finally(() => clearTimeout(timer));
+        }).finally(() => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+        });
         return entry.pending;
     }
 

@@ -1,6 +1,36 @@
 import { test, expect } from '@playwright/test';
 import { testSetup } from './frontent-test-utils.js';
 
+for (const touch of [true, false]) test.describe('extension hit areas ' + (touch ? 'touch' : 'mouse'), () => {
+    test.use({ hasTouch: touch });
+    test('coarse pointer rules stay scoped and preserve layout', async ({ page }) => {
+        await page.setViewportSize({ width: 360, height: 740 });
+        await page.route('**/fixture', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <link rel="stylesheet" href="/css/interface.css">
+            <style>.menu_button,.checkbox_label,.inline-drawer-header{display:flex;font-size:16px;min-height:18px}
+            .row{display:flex;flex-wrap:wrap;justify-content:space-between}</style>
+            <div id="extensions_settings"><div class="inline-drawer-toggle inline-drawer-header">Search</div></div>
+            <div id="extensions_settings2"><div class="row"><label class="checkbox_label"><input type="checkbox">Enable</label>
+            <div class="menu_button menu_button_icon">Open panel</div></div></div>
+            <div id="top-settings-holder"><div class="stcm--btn menu_button">Edit</div></div>
+            <div class="menu_button" id="outside">Other</div>` }));
+        await page.goto('/fixture');
+        expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(touch);
+        for (const width of [360, 390]) {
+            await page.setViewportSize({ width, height: 740 });
+            const sizes = await page.locator('.inline-drawer-header, .checkbox_label, .menu_button').evaluateAll(nodes =>
+                nodes.map(node => [node.offsetHeight, node.getBoundingClientRect().right]));
+            expect(sizes).toHaveLength(5);
+            for (const [height, right] of sizes.slice(0, 4)) {
+                expect(height >= 41).toBe(touch);
+                expect(right).toBeLessThanOrEqual(width);
+            }
+            expect(sizes.at(-1)[0]).toBe(18);
+        }
+    });
+});
+
 for (const width of [1280, 390, 320]) test(`runtime workspace at ${width}px`, async ({ page }) => {
     test.setTimeout(120000);
     await page.setViewportSize({ width, height: width === 320 ? 568 : 820 });

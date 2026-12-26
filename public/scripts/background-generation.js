@@ -42,7 +42,7 @@ export function installBackgroundScheduling({ scheduler, getAccount, subscribe, 
 // Only the server can authorize work on an actually committed generation.
 const effects = new Map();
 let ordinaryTriggers = new WeakMap();
-const processing = new WeakSet();
+const processing = new WeakMap();
 const warned = new WeakMap();
 let effectTimer;
 let pageSuspended = false;
@@ -148,13 +148,15 @@ export function schedulePluginEffects(message, ops) {
     if (!effects.size || message.extra?.background_id || message.extra?.background_draft || hasChatSaveConflict()) return true;
     const reply = replyHash();
     let queued = ordinaryTriggers.get(message);
-    if (queued?.reply !== reply || !queued.owner.matches()) {
+    if (queued?.reply !== reply || !queued.owner.matches() || (queued.canResume && !queued.canResume())) {
         queued = { reply, owner: captureEffectOwner(), ops: new Map(), claimRetries: 0 };
         // Only the current turn may own a queued snapshot. Don't retain an
         // entire prefix for every previous message still reachable in chat.
         ordinaryTriggers = new WeakMap([[message, queued]]);
     }
+    const recovery = processing.get(message) === 'recovery';
     for (const op of ops) {
+        if (recovery && op === 'anima.status') continue;
         if (message.is_user && ['anima.status', 'memory.table'].includes(op)) continue;
         try {
             const handler = effects.get(op);
@@ -180,6 +182,8 @@ function scheduleEffects(delay = 1000) {
             if (effects.get(op)?.key !== key) queued.ops.delete(op);
         }
     }
+    // A duplicate trigger during recovery must not shorten a pending claim retry.
+    if (processing.get(last) === 'recovery' && queued?.ops.size && effectTimer?.queued === queued) return;
     if (pageSuspended || !effects.size || (!backgroundId && !queued?.ops.size) || last.extra?.background_draft || processing.has(last)) {
         if (!processing.has(last)) cachedReply = undefined;
         clearEffectTimer();
@@ -193,6 +197,10 @@ function scheduleEffects(delay = 1000) {
     const id = setTimeout(() => {
         effectTimer = undefined;
         if (chat.at(-1) === last && owner.matches()) return processBackgroundEffects(owner);
+        // A rejected wake is not pending, even if ownership returns before recovery finishes.
+        if (queued && ordinaryTriggers.get(last) === queued && (processing.get(last) === 'recovery' || queued.canResume)) {
+            ordinaryTriggers.delete(last);
+        }
     }, delay);
     effectTimer = { id, last, queued, backgroundId };
 }
@@ -206,6 +214,11 @@ export async function processBackgroundEffects(timerOwner = undefined) {
     const last = chat.at(-1);
     const ordinary = !last?.extra?.background_id;
     const queued = ordinary && ordinaryTriggers.get(last);
+    if (queued?.canResume && !queued.canResume()) {
+        ordinaryTriggers.delete(last);
+        if (effectTimer?.queued === queued) clearEffectTimer();
+        return;
+    }
     const allowed = () => ordinary ? ordinaryTriggers.get(last) === queued : accountStorage.getItem('background_generation') !== 'false';
     if (!dest || !effects.size || !last || (ordinary && !queued?.ops.size) || last.extra?.background_draft || (last.is_user && !ordinary) || last.is_system
         || !getChatVersion() || hasChatSaveConflict() || processing.has(last) || !allowed()) return;
@@ -241,7 +254,8 @@ export async function processBackgroundEffects(timerOwner = undefined) {
         notify(`${label(op)} · ${detail}`, { timeOut: 0, closeButton: true });
     };
     let revisit;
-    processing.add(last);
+    if (ordinary) delete queued.canResume;
+    processing.set(last, 'effects');
     try {
         for (const [op, handler] of [...effects]) {
             if (!valid()) return;
@@ -490,34 +504,62 @@ export async function recoverAnimaStatus(task, { onFailure } = {}) {
     const reply = replyHash();
     const version = getChatVersion();
     const epoch = pageEpoch;
-    let token, closed = false, prepared = false;
-    const current = () => !closed && epoch === pageEpoch && !pageSuspended && !isGenerating() && effects.get(op) === handler && handler.enabled()
-        && owner.confirmed() && replyHash() === reply && (prepared || version === getChatVersion());
+    const headers = { ...getRequestHeaders() };
+    const ordinary = !last.extra?.background_id;
+    const recoverUntil = task.plugins?.find(p => p.op === op)?.recoverUntil;
+    let token, closed = false, prepared = false, completing = false;
+    const sameTarget = () => ownsScope() && epoch === pageEpoch && !pageSuspended && !isGenerating() && !hasChatSaveConflict()
+        && target()?.avatar === dest.avatar && target()?.file === dest.file && headers['X-CSRF-Token'] === getRequestHeaders()['X-CSRF-Token'];
+    const ownsReply = () => sameTarget() && owner.confirmed() && replyHash() === reply;
+    const eligible = () => !closed && !completing && effects.get(op) === handler && handler.enabled();
+    const current = () => eligible() && ownsReply() && (prepared || version === getChatVersion());
     const rpc = async (action, phase = undefined) => {
-        if (!current()) throw Error('Status target changed');
+        // Losing the handler revokes write access, not ownership of an unused lease.
+        if (action === 'unknown') {
+            if (!ownsReply() || version !== getChatVersion()) return;
+        } else if (!current()) throw Error('Status target changed');
+        if (action === 'done') completing = true;
         let response;
         try {
             response = await fetch(endpoint + '/effects', {
-                method: 'POST', headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15000),
-                body: JSON.stringify({ ...dest, ordinary: !last.extra?.background_id, version: getChatVersion(), op, action, reply, token, phase,
-                    recoverUntil: task.plugins?.find(p => p.op === op)?.recoverUntil }),
+                method: 'POST', headers, cache: 'no-store', signal: AbortSignal.timeout(15000),
+                body: JSON.stringify({ ...dest, ordinary, version: getChatVersion(), op, action, reply, token, phase, recoverUntil }),
             });
             if (!response.ok) throw Error('Receipt unavailable');
-            return await response.json();
+            const data = await response.json();
+            if (['check', 'progress'].includes(action) && (data?.state !== 'running' || (data.token !== undefined && data.token !== token))) {
+                token = undefined;
+                closed = true;
+            }
+            return data;
         } catch (error) {
             if (action !== 'progress' && action !== 'unknown') diagnose(!response ? 'network' : response.ok ? 'format' : 'http', response, error);
             throw error;
         }
     };
-    processing.add(last);
+    // Check at wake time too: ownership may be lost and restored while recovery awaits the handler.
+    const canResume = queue => !!version && version === getChatVersion() && ownsReply() && queue.owner.confirmed();
+    // Only a scheduled queue is pending. Start live triggers on a clean queue
+    // rather than letting a different operation revive dormant work.
+    const pending = ordinary && ordinaryTriggers.get(last);
+    if (pending) {
+        pending.ops.delete(op);
+        if (effectTimer?.queued !== pending || !pending.ops.size || (pending.canResume && !pending.canResume())) {
+            ordinaryTriggers.delete(last);
+            if (effectTimer?.queued === pending) clearEffectTimer();
+        } else {
+            pending.canResume = () => canResume(pending);
+        }
+    }
+    processing.set(last, 'recovery');
     try {
         const result = await rpc('recover');
-        if (result?.state !== 'running' || !result.token || !result.data || !current()) {
+        if (result?.state === 'running' && typeof result.token === 'string' && result.token) token = result.token;
+        if (!token || !result.data || !current()) {
             const refused = ['unavailable', 'stale'].includes(result?.state);
             diagnose(refused || (result?.token && result?.data) ? 'conflict' : 'format');
             return false;
         }
-        token = result.token;
         const ok = await handler.recover({ last, index: chat.length - 1, current, needsValidation: result.needsValidation === true,
             diagnose(input) {
                 try { return !closed && diagnose(input.reason); } catch { return false; }
@@ -529,8 +571,7 @@ export async function recoverAnimaStatus(task, { onFailure } = {}) {
             prepareStatus(data) {
                 if (prepared || !current()) throw Error('Status target changed');
                 prepared = true;
-                return { message: owner.status(data), canSave: () => !closed && !pageSuspended && epoch === pageEpoch && !isGenerating()
-                    && effects.get(op) === handler && handler.enabled() && version === getChatVersion() && owner.matches() };
+                return { message: owner.status(data), canSave: () => eligible() && sameTarget() && version === getChatVersion() && owner.matches() };
             },
         }, result.data);
         if (ok !== true || !current()) {
@@ -538,13 +579,23 @@ export async function recoverAnimaStatus(task, { onFailure } = {}) {
             return false;
         }
         const done = await rpc('done');
-        token = undefined;
         if (done.state !== 'done') diagnose('unknown');
         return done.state === 'done';
     } finally {
-        if (token) await rpc('unknown').catch(() => {});
         closed = true;
+        if (token && !prepared && !completing) await rpc('unknown').catch(() => {});
         processing.delete(last);
+        const queued = ordinary && ordinaryTriggers.get(last);
+        if (queued) {
+            // Guard the queue itself, including a retry timer that has not fired yet.
+            queued.canResume = () => canResume(queued);
+            if (queued.ops.size && queued.reply === reply && queued.canResume()) {
+                scheduleEffects();
+            } else {
+                ordinaryTriggers.delete(last);
+                if (effectTimer?.queued === queued) clearEffectTimer();
+            }
+        }
     }
 }
 

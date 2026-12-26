@@ -1,9 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { createRuntimeScheduler } from '../public/scripts/util/runtime-scheduler.js';
 import { createExtensionServices } from '../public/scripts/extension-services.js';
 import { createRuntimeBus } from '../public/scripts/util/runtime-bus.js';
+
+test('repeated service replacement drains page subscriptions, signals, timers and queued events', async () => {
+    const bus = createRuntimeBus();
+    const host = createExtensionServices(() => true, bus.api);
+    const source = new EventEmitter();
+    let stale = 0, cleanups = 0;
+    for (let i = 0; i < 1000; i++) {
+        let signal;
+        const remove = host.api.register('fixture', { id: 'probe', version: 1 }, scope => {
+            signal = scope.signal;
+            scope.dispose(() => cleanups++);
+            scope.later(() => stale++, 60000);
+            scope.listen(source, 'event', () => stale++);
+            scope.bus.subscribe('probe', 'change', () => stale++);
+            const owner = scope.bus.expose({ read: () => i }, ['change']);
+            return () => owner.emit('change', i);
+        });
+        const handle = await host.api.resolve('probe', 1);
+        assert.equal(await bus.api.call('probe', 'read', null), i);
+        const pending = handle.call();
+        remove();
+        await assert.rejects(pending, { code: 'REVOKED' });
+        assert.equal(source.listenerCount('event'), 0);
+        assert.equal(getEventListeners(signal, 'abort').length, 0);
+    }
+    const stats = bus.api.diagnostics();
+    assert.deepEqual([cleanups, stale, stats.pending, stats.active, stats.subscriptions, stats.faults], [1000, 0, 0, 0, 0, 0]);
+    assert.equal(host.diagnostics().length, 0);
+    assert.deepEqual(bus.api.list().map(item => item.name), ['st.bus']);
+    host.close();
+});
 
 test('synchronous replacement during abort leaves discovery in the available state', async () => {
     const { api } = createRuntimeBus();
@@ -65,6 +96,47 @@ test('unload during registration cannot leave a dormant service for the next ena
     host.enable('extension');
     assert.deepEqual(host.api.list(), []);
 });
+
+test('successful activation releases only its own abort listener before service revocation', async () => {
+    const host = createExtensionServices();
+    const events = [];
+    const onAbort = () => events.push('abort');
+    let signal;
+    host.api.register('extension', service, resources => {
+        signal = resources.signal;
+        signal.addEventListener('abort', onAbort, { once: true });
+        resources.dispose(() => events.push('first'));
+        resources.dispose(() => events.push('second'));
+        return () => 42;
+    });
+    const handle = await host.api.resolve('reader', 1);
+    assert.deepEqual(getEventListeners(signal, 'abort'), [onAbort]);
+    assert.equal(await handle.call(), 42);
+    host.disable('extension');
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(events, ['abort', 'second', 'first']);
+    await assert.rejects(handle.call(), { code: 'REVOKED' });
+});
+
+for (const code of ['ACTIVATION', 'ACTIVATION_TIMEOUT', 'REVOKED']) {
+    test(`activation releases its abort listener on ${code}`, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const host = createExtensionServices();
+        const started = Promise.withResolvers();
+        host.api.register('extension', service, ({ signal }) => {
+            started.resolve(signal);
+            if (code === 'ACTIVATION') throw Error('synthetic');
+            return new Promise(() => {});
+        });
+        const rejected = assert.rejects(host.api.resolve('reader', 1), { code });
+        const signal = await started.promise;
+        if (code === 'REVOKED') host.disable('extension');
+        if (code === 'ACTIVATION_TIMEOUT') t.mock.timers.runAll();
+        await rejected;
+        assert.equal(signal.aborted, true);
+        assert.deepEqual(getEventListeners(signal, 'abort'), []);
+    });
+}
 
 test('auto-fire before listener insertion cannot leak an already revoked service', async () => {
     const host = createExtensionServices();

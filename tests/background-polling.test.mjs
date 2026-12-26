@@ -345,6 +345,38 @@ for (const mode of ['foreground', 'background', 'closed', 'wrong job', 'refused'
     assert.ok(p.calls.every(c => ['status', 'list', 'review'].includes(c.body.action)));
 });
 
+test('stable passive task rows survive refresh but actions never inherit confirmed ownership', async t => {
+    const p = page();
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    const rows = list('live');
+    const saved = { avatar: 'A.png', file: 'stable', generation: { state: 'saved' }, plugins: [] };
+    rows.tasks.push(saved);
+    const sections = () => p.document.body.querySelectorAll('section');
+    p.calls.at(-1).answer(rows);
+    await tick();
+    const [first, stable] = sections();
+    const stop = p.find('取消生成');
+    p.find('刷新').click();
+    p.calls.at(-1).answer(rows);
+    await tick();
+    assert.equal(sections()[1], stable);
+    assert.notEqual(sections()[0], first);
+    stop.click();
+    assert.equal(p.calls.length, 2);
+    saved.generation.state = 'failed';
+    p.find('刷新').click();
+    p.calls.at(-1).answer(rows);
+    await tick();
+    assert.notEqual(sections()[1], stable);
+    const failed = sections()[1];
+    p.find('关闭').click();
+    p.entry.click();
+    p.calls.at(-1).answer(rows);
+    await tick();
+    assert.notEqual(sections()[1], failed);
+});
+
 test('an explicit review rejection remains visible after the follow-up list and is not replayed', async () => {
     const p = page();
     p.init();
