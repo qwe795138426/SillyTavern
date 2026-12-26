@@ -4992,8 +4992,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     const ownsScope = captureRuntimeScope();
     const ownsInput = captureGenerationTarget();
     console.log('Generate entered');
-    setGenerationProgress(0);
-    generation_started = new Date();
+    if (!dryRun) {
+        setGenerationProgress(0);
+        generation_started = new Date();
+    }
 
     // Prevent generation from shallow characters
     await unshallowCharacter(this_chid);
@@ -5001,8 +5003,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     // Occurs every time, even if the generation is aborted due to slash commands execution
     await eventSource.emit(event_types.GENERATION_STARTED, type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage }, dryRun);
 
-    // Don't recreate abort controller if signal is passed
-    if (!(abortController && signal)) {
+    // A nested prompt preview must not take ownership of a live dispatch.
+    if (!dryRun && !(abortController && signal)) {
         abortController = new AbortController();
     }
 
@@ -5025,12 +5027,12 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
     if (main_api == 'kobold' && kai_settings.streaming_kobold && !kai_flags.can_use_streaming) {
         toastr.error(t`Streaming is enabled, but the version of Kobold used does not support token streaming.`, undefined, { timeOut: 10000, preventDuplicates: true });
-        unblockGeneration(type);
+        if (!dryRun) unblockGeneration(type);
         return Promise.resolve();
     }
 
     if (isHordeGenerationNotAllowed()) {
-        unblockGeneration(type);
+        if (!dryRun) unblockGeneration(type);
         return Promise.resolve();
     }
 
@@ -5106,7 +5108,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             setCharacterName('');
         } else {
             console.log('No enabled members found');
-            unblockGeneration(type);
+            if (!dryRun) unblockGeneration(type);
             return Promise.resolve();
         }
     }

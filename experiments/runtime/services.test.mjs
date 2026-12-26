@@ -243,58 +243,230 @@ test('management distinguishes waiting, denial, revocation and mismatched versio
     host.close();
 });
 
-test('hosted bootstrap keeps inactive and pending silent; failures release scheduling and expose a safe correlated reason', async () => {
-    const source = readFileSync(new URL('../../public/scripts/extensions.js', import.meta.url), 'utf8');
-    const start = source.slice(source.indexOf('let hostingStarted'), source.indexOf('export function getExtensionServices'))
-        .replaceAll('await import(', 'await load(');
-    const owner = 'third-party/Anima-Memory-System';
-    async function run(mode) {
-        const serviceHost = createExtensionServices();
-        let releases = 0, connected = false;
-        const warnings = [];
-        const plugin = {
-            inspectStatusPilot: () => ({ connected, pending: mode === 'pending' ? 1 : 0 }),
-            setStatusPilot() {
-                if (mode === 'pending') return false;
-                if (mode === 'missing') return true;
-                if (mode === 'conflict') {
-                    serviceHost.api.register('private', { id: 'anima.status', version: 1 }, () => identity);
-                    return false;
-                }
-                serviceHost.api.register(owner, { id: 'anima.status', version: 1, approval: 'status' }, () => {
-                    if (mode === 'activation') throw { get message() { throw Error('private'); }, code: 'VERSION' };
-                    connected = true;
-                    return identity;
-                });
-                return true;
-            },
-        };
-        const env = {
-            serviceHost, captureRuntimeScope, reportRuntimeError, activeExtensions: new Set([owner]), extension_settings: { disabledExtensions: [] },
-            getContext: () => ({}), setExtensionServicesEnabled: async () => {}, toastr: { warning: text => warnings.push(text) },
-            fetch: async () => mode === 'http' ? new Response('private', { status: 403 }) : Response.json({ active: mode !== 'legacy' }),
-            load: async path => path.endsWith('index.js') ? (mode === 'version' ? {} : plugin) : {
-                createRuntimeScheduler: () => ({}), installBackgroundScheduling: () => () => releases++,
-            },
-        };
-        const bootstrap = new Function(...Object.keys(env), `${start}\nreturn startHostedStatus;`)(...Object.values(env));
+const statusOwner = 'third-party/Anima-Memory-System';
+const statusService = { id: 'anima.status', version: 1, approval: 'status' };
+
+function section(file, start, end) {
+    const source = readFileSync(new URL(`../../public/scripts/${file}.js`, import.meta.url), 'utf8');
+    const first = source.indexOf(start), last = source.indexOf(end, first);
+    assert.ok(first >= 0 && last > first, `Missing ${file} section: ${start}`);
+    return source.slice(first, last).replace(/^import .*;$/gm, '').replace(/^export /gm, '').replaceAll('import(', 'load(');
+}
+
+const hostCode = section('extensions', 'let serviceHost;', 'const extensionLoadErrors');
+const schedulingCode = section('background-generation', 'let current;', '// These hooks');
+const finishCode = section('background-generation', 'export function finishBackground', 'function target(');
+
+function hostedPage(mode = 'active') {
+    // One isolated copy of the real installer. No polling, DOM, generation or transport.
+    const bg = new Function('chat', `'use strict';\n${schedulingCode}\n${finishCode}
+        return { install: installBackgroundScheduling, binding: () => scheduling, receipt: () => current,
+            setReceipt: value => { current = value; }, finishBackground };`)([]);
+    const hosts = [], installed = [], released = [], warnings = [];
+    const pilot = { ready: true, connected: false, starts: 0, registrations: 0 };
+    const gates = {}, loads = [], requests = [];
+    function register() {
+        page.api().register(statusOwner, statusService, async scope => {
+            pilot.starts++;
+            if (mode === 'activation') throw { get message() { throw Error('private'); }, code: 'VERSION' };
+            await gates.activation;
+            scope.signal.throwIfAborted();
+            pilot.connected = true;
+            scope.dispose(() => { pilot.connected = false; });
+            return () => {
+                const binding = bg.binding();
+                return binding.scheduler.run(binding.account, { kind: 'read', lane: 'interactive' }, () => binding);
+            };
+        });
+    }
+    const plugin = {
+        inspectStatusPilot: () => pilot.ready ? { connected: pilot.connected, pending: Number(mode === 'pending') } : undefined,
+        setStatusPilot(value) {
+            assert.equal(value, 'active');
+            pilot.registrations++;
+            if (mode === 'pending') return false;
+            if (mode === 'missing') return true;
+            if (mode === 'conflict') {
+                page.api().register('private', { id: statusService.id, version: 1 }, () => identity);
+                return false;
+            }
+            if (!page.api().list().some(item => item.id === statusService.id)) register();
+            return true;
+        },
+    };
+    const env = {
+        captureRuntimeScope, reportRuntimeError, pageBus: {}, activeExtensions: new Set([statusOwner, 'private']),
+        extension_settings: { disabledExtensions: mode === 'disabled' ? [statusOwner] : [] },
+        getContext: () => ({ getCurrentUserHandle: () => 'synthetic' }), toastr: { warning: text => warnings.push(text) },
+        async fetch(path) {
+            requests.push(path);
+            assert.equal(path, '/api/background-generation/hosting');
+            await gates.config;
+            return mode === 'http' ? new Response('private', { status: 403 }) : Response.json({ active: mode !== 'legacy' });
+        },
+        async load(path) {
+            loads.push(path);
+            if (path === `/scripts/extensions/${statusOwner}/index.js`) return mode === 'version' ? {} : plugin;
+            if (path === './util/runtime-scheduler.js') return { createRuntimeScheduler: () => ({ run: (_account, _spec, read) => read() }) };
+            if (path === './extension-services.js') {
+                await gates.hostImport;
+                return { createExtensionServices, mountServiceCenter: host => {
+                    hosts.push(host);
+                    return () => { if (mode === 'unmount') throw Error('fixture unmount'); };
+                } };
+            }
+            assert.equal(path, './background-generation.js');
+            return { installBackgroundScheduling(options) {
+                const release = bg.install(options);
+                const binding = bg.binding();
+                installed.push(binding);
+                return () => { released.push(binding); release(); };
+            } };
+        },
+    };
+    const page = new Function(...Object.keys(env), `'use strict';\n${hostCode}
+        return { start: startHostedStatus, toggle: setExtensionServicesEnabled, api: getExtensionServices };`)(...Object.values(env));
+    return { ...page, bg, hosts, installed, released, warnings, pilot, gates, loads, requests, register };
+}
+
+test('hosted bootstrap keeps inactive and pending silent; failures release scheduling and expose a safe correlated reason', async t => {
+    resources(t);
+    for (const mode of ['legacy', 'disabled', 'pending', 'active', 'missing', 'version', 'conflict', 'activation', 'denied', 'revoked', 'http']) {
+        const p = hostedPage(mode);
+        if (['denied', 'revoked'].includes(mode)) {
+            await p.toggle(true);
+            p.register();
+            const host = p.hosts[0];
+            await host.manage(host.diagnostics()[0].key, mode === 'denied' ? 'deny' : 'revoke');
+        }
         const before = recentRuntimeErrors()[0];
-        await bootstrap();
-        await bootstrap();
-        if (['legacy', 'pending', 'active'].includes(mode)) {
+        await p.start();
+        await p.start();
+        assert.equal(p.requests.length, Number(mode !== 'disabled'));
+        if (['legacy', 'disabled'].includes(mode)) assert.deepEqual(p.loads, []);
+        if (['legacy', 'disabled', 'pending', 'active'].includes(mode)) {
             assert.equal(recentRuntimeErrors()[0], before);
-            assert.deepEqual(warnings, []);
+            assert.deepEqual(p.warnings, []);
         } else {
             const [item] = recentRuntimeErrors();
             assert.equal(item.reason, mode);
             assert.equal(item.component, 'hosting');
-            assert.deepEqual(warnings, [item.text]);
+            assert.deepEqual(p.warnings, [item.text]);
             assert.doesNotMatch(item.text, /private|VERSION|anima.status/);
             if (mode === 'http') assert.equal(item.status, 403);
         }
-        assert.equal(connected, mode === 'active');
-        assert.equal(releases, Number(['pending', 'missing', 'conflict', 'activation'].includes(mode)));
-        serviceHost.close();
+        if (['denied', 'revoked'].includes(mode)) {
+            assert.equal(p.hosts[0].diagnostics()[0].decision, mode);
+            assert.equal(p.pilot.starts, 0);
+        }
+        assert.equal(p.pilot.connected, mode === 'active');
+        assert.equal(p.released.length, Number(['pending', 'missing', 'conflict', 'activation', 'denied', 'revoked'].includes(mode)));
+        if (mode !== 'active') assert.equal(p.bg.binding(), undefined);
+        await p.toggle(false);
     }
-    for (const mode of ['legacy', 'pending', 'active', 'missing', 'version', 'conflict', 'activation', 'http']) await run(mode);
 });
+
+test('a failing panel unmount cannot leave a hosted service connected', async () => {
+    const p = hostedPage('unmount');
+    await p.start();
+    assert.equal(p.pilot.connected, true);
+    await assert.rejects(p.toggle(false), /fixture unmount/);
+    assert.equal(p.pilot.connected, false);
+    assert.equal(p.released.length, 1);
+    await p.toggle(false);
+    assert.equal(p.released.length, 1);
+});
+
+test('only host teardown releases successful status scheduling, without clearing a live generation receipt', async t => {
+    resources(t);
+    const p = hostedPage();
+    await p.start();
+    const [host] = p.hosts, [binding] = p.installed;
+    const [{ key }] = host.diagnostics();
+    assert.equal(binding.statusOnly, true);
+    assert.equal(binding.account, 'synthetic');
+    const resolve = () => host.api.resolve(statusService.id, 1);
+    const first = await resolve();
+    assert.equal(await first.call(), binding);
+    await host.manage(key, 'stop');
+    await assert.rejects(first.call(), { code: 'REVOKED' });
+    await host.manage(key, 'enable');
+    await assert.rejects(resolve(), { code: 'DENIED' });
+    assert.equal(p.pilot.starts, 1);
+    await host.manage(key, 'allow');
+    assert.equal(await (await resolve()).call(), binding);
+    assert.deepEqual(p.released, []);
+
+    const receipt = Object.freeze({ id: 'in-flight' });
+    p.bg.setReceipt(receipt);
+    await p.toggle(false);
+    await p.toggle(false);
+    assert.deepEqual(p.released, [binding]);
+    assert.equal(p.bg.binding(), undefined);
+    assert.equal(p.bg.receipt(), receipt);
+    const replace = () => p.bg.install({ getAccount: () => 'replacement', scheduler: {} });
+    assert.throws(replace, /Cannot change background scheduling/);
+    p.bg.finishBackground(receipt.id);
+    await p.toggle(true);
+    await p.start();
+    assert.deepEqual(p.api().list(), []); // Re-enabling is not another bootstrap or grant.
+    const release = replace();
+    assert.notEqual(p.bg.binding(), binding);
+    release();
+    await p.toggle(false);
+    assert.deepEqual(p.released, [binding]);
+});
+
+test('shutdown before the hosting response cannot recreate a disabled host', async t => {
+    resources(t);
+    const p = hostedPage(), config = Promise.withResolvers();
+    p.gates.config = config.promise;
+    const boot = p.start();
+    await p.toggle(false);
+    config.resolve();
+    await boot;
+    assert.equal(p.api(), undefined);
+    assert.deepEqual(p.hosts, []);
+    assert.deepEqual(p.installed, []);
+});
+
+for (const wait of ['host import', 'pilot readiness', 'activation']) {
+    test(`shutdown and replacement during ${wait} cannot inherit a stale bootstrap`, async t => {
+        const { timers } = resources(t);
+        const p = hostedPage(), gate = Promise.withResolvers();
+        if (wait === 'host import') p.gates.hostImport = gate.promise;
+        if (wait === 'pilot readiness') p.pilot.ready = false;
+        if (wait === 'activation') p.gates.activation = gate.promise;
+        const boot = p.start();
+        await tick();
+        assert.equal(p.loads.at(-1), './extension-services.js');
+        assert.equal(p.hosts.length, Number(wait !== 'host import'));
+        assert.equal(timers.size, Number(wait !== 'host import'));
+        assert.equal(p.pilot.starts, Number(wait === 'activation'));
+        const [wake] = timers;
+        const closing = p.toggle(false);
+        assert.equal(p.bg.binding(), undefined, 'teardown must not wait for activation to settle');
+        assert.equal(timers.size, 0, 'teardown clears a pending readiness or activation deadline');
+        // Leave the slot free during the delayed host import: only ownership, not
+        // an installer conflict, can keep that continuation from granting the new entry.
+        const release = wait === 'host import' ? undefined : p.bg.install({ getAccount: () => 'replacement', scheduler: {} });
+        const replacement = p.bg.binding();
+        delete p.gates.hostImport;
+        await closing;
+        await p.toggle(true);
+        p.register();
+        if (wait === 'pilot readiness') { timers.delete(wake); wake(); }
+        gate.resolve();
+        await tick();
+        assert.equal(timers.size, 0, 'a stale readiness poll must not rearm');
+        await boot;
+        assert.equal(p.pilot.registrations, Number(wait === 'activation'));
+        assert.equal(p.hosts.at(-1).diagnostics()[0].decision, 'pending');
+        await assert.rejects(p.api().resolve(statusService.id, 1), { code: 'DENIED' });
+        assert.equal(p.bg.binding(), replacement);
+        assert.deepEqual(p.released, p.installed);
+        await p.toggle(false);
+        assert.equal(p.bg.binding(), replacement);
+        release?.();
+    });
+}

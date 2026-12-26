@@ -46,16 +46,26 @@ import { captureRuntimeScope, reportRuntimeError } from './runtime-errors.js';
 import { pageBus } from './util/runtime-bus.js';
 let serviceSwitch = 0;
 let removeServiceCenter;
+/** @type {AbortController | undefined} One bootstrap per page, even after teardown. */
+let hostingLifetime;
 
 /** Page-only experiment. Opt in before extension activation, never via persisted settings. */
 export async function setExtensionServicesEnabled(enabled) {
     const request = ++serviceSwitch;
     if (enabled !== true) {
         const previous = serviceHost;
+        const unmount = removeServiceCenter;
         serviceHost = undefined;
-        removeServiceCenter?.();
         removeServiceCenter = undefined;
-        previous?.close();
+        try {
+            unmount?.();
+        } finally {
+            try {
+                previous?.close();
+            } finally {
+                hostingLifetime?.abort();
+            }
+        }
         return;
     }
     const { createExtensionServices, mountServiceCenter } = await import('./extension-services.js');
@@ -67,11 +77,11 @@ export async function setExtensionServicesEnabled(enabled) {
 }
 
 /** Registration starts in the existing manifest activate hook, after admission. */
-let hostingStarted = false;
 async function startHostedStatus() {
     const owner = 'third-party/Anima-Memory-System';
-    if (hostingStarted || !activeExtensions.has(owner) || extension_settings.disabledExtensions.includes(owner)) return;
-    hostingStarted = true;
+    if (hostingLifetime || !activeExtensions.has(owner) || extension_settings.disabledExtensions.includes(owner)) return;
+    const lifetime = hostingLifetime = new AbortController();
+    const { signal } = lifetime;
     const ownsScope = captureRuntimeScope();
     let stage = 'check', reason = 'network', host;
     function warn(reason, error = undefined, response = undefined) {
@@ -80,11 +90,11 @@ async function startHostedStatus() {
         try { if (item) toastr.warning(item.text); } catch { /* History remains available without toasts. */ }
     }
     try {
-        const response = await fetch('/api/background-generation/hosting', { cache: 'no-store' });
+        const response = await fetch('/api/background-generation/hosting', { cache: 'no-store', signal });
         if (!response.ok) return warn('http', undefined, response);
         reason = 'format';
         const config = await response.json();
-        if (config.active === false) return;
+        if (signal.aborted || config.active === false) return;
         if (config.active !== true) return warn(reason);
         stage = 'load';
         reason = 'failed';
@@ -92,15 +102,34 @@ async function startHostedStatus() {
         if (typeof plugin.inspectStatusPilot !== 'function' || typeof plugin.setStatusPilot !== 'function') return warn('version');
         const { createRuntimeScheduler } = await import('./util/runtime-scheduler.js');
         const { installBackgroundScheduling } = await import('./background-generation.js');
+        if (signal.aborted || extension_settings.disabledExtensions.includes(owner)) return;
         await setExtensionServicesEnabled(true);
+        if (signal.aborted) return;
         host = serviceHost;
-        for (let i = 0; i < 300 && !plugin.inspectStatusPilot(); i++) await new Promise(resolve => setTimeout(resolve, 100));
+        for (let i = 0; i < 300 && !signal.aborted && !plugin.inspectStatusPilot(); i++) {
+            await new Promise(resolve => {
+                const timer = setTimeout(wake, 100);
+                function wake() {
+                    clearTimeout(timer);
+                    signal.removeEventListener('abort', wake);
+                    resolve();
+                }
+                if (signal.aborted) wake();
+                else signal.addEventListener('abort', wake, { once: true });
+            });
+        }
         if (extension_settings.disabledExtensions.includes(owner)) return;
         if (!host || serviceHost !== host) return warn('revoked');
         const pilot = plugin.inspectStatusPilot();
         if (!pilot) return warn('timeout');
         stage = 'register';
         const release = installBackgroundScheduling({ scheduler: createRuntimeScheduler(), getAccount: getContext().getCurrentUserHandle, statusOnly: true });
+        if (signal.aborted) {
+            release();
+            return;
+        }
+        // The host owns the adapter during activation and across later per-service stops.
+        signal.addEventListener('abort', release, { once: true });
         let connected = false;
         try {
             const registered = plugin.setStatusPilot('active');
@@ -115,12 +144,14 @@ async function startHostedStatus() {
             if (entry?.decision !== 'pending') return warn('conflict');
             stage = 'activate';
             await host.manage(entry.key, 'allow');
+            if (signal.aborted) return;
             connected = Boolean(plugin.inspectStatusPilot()?.connected);
             if (!connected) return warn('unknown');
         } finally {
-            if (!connected) release();
+            if (!connected) lifetime.abort();
         }
     } catch (error) {
+        if (!host && signal.aborted) return;
         warn(host?.failureReason(error) ?? reason, error);
     }
 }

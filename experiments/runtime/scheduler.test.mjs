@@ -265,3 +265,145 @@ test('only a queued read of the same version with all fields may replace a refre
     await Promise.all([running, full, ...independent]);
     assert.deepEqual(hits, [['v2', ['b']], ['v1', ['c']], ['v1', ['a', 'b', 'd']]]);
 });
+
+test('ordered child submitted by a dependency getter runs before its same-target parent', async () => {
+    const pool = createRuntimeScheduler();
+    const order = [];
+    const controller = new AbortController();
+    let child;
+    const input = {
+        get promise() {
+            child = pool.run('A', { ...cpu, kind: 'transform', target: disk.target }, () => {
+                order.push('child');
+                return 42;
+            });
+            return child;
+        },
+    };
+    const parent = pool.run('A', { ...disk, depends: [input], signal: controller.signal }, ([value]) => {
+        order.push('parent');
+        return value;
+    });
+    const result = Promise.allSettled([child, parent]);
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(order, ['child', 'parent']);
+        assert.deepEqual(await result, Array(2).fill({ status: 'fulfilled', value: 42 }));
+        assert.equal(pool.size(), 0);
+    } finally {
+        controller.abort();
+    }
+});
+
+test('descriptor getters run once before the last waiting place is assigned', async () => {
+    const pool = createRuntimeScheduler({ queueLimit: 1 });
+    const gate = Promise.withResolvers();
+    const held = pool.run('A', cpu, () => gate.promise);
+    const dep = pool.run('A', ui, () => 1);
+    const reads = [], calls = [];
+    let nested;
+    const input = {
+        get promise() { reads.push('promise'); return dep; },
+        get timeout() { reads.push('timeout'); return undefined; },
+        get optional() { reads.push('optional'); return undefined; },
+        get maxAge() {
+            reads.push('maxAge');
+            nested = pool.run('A', cpu, () => calls.push('nested'));
+            return undefined;
+        },
+    };
+    const outer = pool.run('A', { ...cpu, depends: [input] }, () => calls.push('outer'));
+    gate.resolve();
+    const [first, second] = await Promise.allSettled([nested, outer, held, dep]);
+    assert.deepEqual(reads, ['promise', 'timeout', 'optional', 'maxAge']);
+    assert.equal(first.status, 'fulfilled');
+    assert.equal(second.reason?.code, 'QUEUE_FULL');
+    assert.deepEqual(calls, ['nested']);
+    assert.equal(pool.size(), 0);
+});
+
+test('throwing dependency getter returns an owned rejection without admitting the task', async () => {
+    const pool = createRuntimeScheduler();
+    const depends = [{ get promise() { throw false; } }];
+    const rejected = pool.run('A', { ...disk, depends }, assert.fail);
+    const size = pool.size();
+    const consumer = pool.run('A', { ...ui, depends: [{ promise: rejected }] }, assert.fail);
+    assert.deepEqual(await Promise.allSettled([rejected, consumer]), Array(2).fill({ status: 'rejected', reason: false }));
+    assert.equal(size, 0);
+    assert.equal(pool.size(), 0);
+});
+
+for (const phase of ['descriptor', 'waiting', 'yielded']) {
+    test(`abort during ${phase} releases timers, listeners and capacity`, async t => {
+        const timers = new Set(), listeners = new Set();
+        t.mock.method(globalThis, 'setTimeout', callback => {
+            timers.add(callback);
+            return callback;
+        });
+        t.mock.method(globalThis, 'clearTimeout', timer => timers.delete(timer));
+        const { addEventListener, removeEventListener } = AbortSignal.prototype;
+        t.mock.method(AbortSignal.prototype, 'addEventListener', function (type, fn, options) {
+            if (type === 'abort') listeners.add(fn);
+            return addEventListener.call(this, type, fn, options);
+        });
+        t.mock.method(AbortSignal.prototype, 'removeEventListener', function (type, fn, options) {
+            if (type === 'abort') listeners.delete(fn);
+            return removeEventListener.call(this, type, fn, options);
+        });
+        const pool = createRuntimeScheduler({ queueLimit: 1 });
+        const controller = new AbortController();
+        const gate = Promise.withResolvers();
+        const dep = pool.run('A', disk, () => gate.promise);
+        const depends = phase === 'yielded' ? [] : [{ promise: dep }, {
+            promise: dep,
+            get optional() {
+                if (phase === 'descriptor') controller.abort(null);
+                return true;
+            },
+        }];
+        let calls = 0;
+        const cancelled = pool.run('A', { ...cpu, depends, signal: controller.signal }, () => {
+            if (phase === 'yielded') return { resume: () => ++calls };
+            calls++;
+        });
+        const result = Promise.allSettled([cancelled]);
+        if (phase === 'yielded') await Promise.resolve();
+        if (phase !== 'descriptor') {
+            assert.equal(timers.size, phase === 'yielded' ? 1 : 2);
+            assert.equal(listeners.size, phase === 'yielded' ? 1 : 3);
+            controller.abort(null);
+        }
+        assert.deepEqual(await result, [{ status: 'rejected', reason: null }]);
+        assert.equal(timers.size, 0);
+        assert.equal(listeners.size, 0);
+        assert.equal(pool.size(), 1);
+        assert.equal(await pool.run('A', cpu, () => 'next'), 'next');
+        gate.resolve();
+        await dep;
+        assert.equal(calls, 0);
+        assert.equal(pool.size(), 0);
+    });
+}
+
+test('only an admitted covering refresh replaces a queued read at saturation', async () => {
+    const pool = createRuntimeScheduler({ queueLimit: 1 });
+    const gate = Promise.withResolvers();
+    const held = pool.run('A', cpu, () => gate.promise);
+    const calls = [];
+    const submit = (fields, signal) => pool.run('A', {
+        ...cpu, signal, refresh: { key: 'chat', version: 'v1', fields },
+    }, () => calls.push(fields));
+    const original = submit(['a']);
+    const superseded = assert.rejects(original, { code: 'SUPERSEDED' });
+    await assert.rejects(submit(['b']), { code: 'QUEUE_FULL' });
+    assert.deepEqual(await Promise.allSettled([submit(['a', 'b'], AbortSignal.abort(false))]), [{ status: 'rejected', reason: false }]);
+    assert.equal(pool.size(), 2);
+    const replacement = submit(['a', 'b']);
+    await superseded;
+    assert.equal(pool.size(), 2);
+    await assert.rejects(submit(['c']), { code: 'QUEUE_FULL' });
+    gate.resolve();
+    await Promise.all([held, replacement]);
+    assert.deepEqual(calls, [['a', 'b']]);
+    assert.equal(pool.size(), 0);
+});

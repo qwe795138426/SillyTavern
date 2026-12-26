@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
 // Executed by Chrome on the complete local application, with no production profile.
-async function probe(api, plugins) {
+async function probe(api, plugins, overlapPreview) {
     const host = await import('/script.js');
     const { TextCompletionService } = await import('/scripts/custom-request.js');
     const { kai_settings, kai_flags } = await import('/scripts/kai-settings.js');
@@ -33,12 +33,14 @@ async function probe(api, plugins) {
     const events = [];
     const saves = [];
     const changes = [];
+    const admission = { previews: 0, attempts: 0, stage: 'setup' };
     const onChange = id => changes.push(id);
     host.eventSource.on(host.event_types.CHAT_CHANGED, onChange);
     const original = window.fetch;
     window.fetch = async (url, options) => {
         const save = /^\/api\/chats\/(?:group\/)?save$/.test(String(url));
         const tool = save && !!host.chat.at(-1)?.extra?.tool_invocations;
+        if (String(url).endsWith('/generate')) admission.attempts++;
         const result = await original(url, options);
         if (save) saves.push([tool ? 'tool' : 'chat', result.status]);
         if (String(url).endsWith('/generate')) {
@@ -56,7 +58,27 @@ async function probe(api, plugins) {
         await host.Generate('regenerate');
         accountStorage.setItem('background_generation', 'true');
         document.getElementById('send_textarea').value = 'question2';
-        await host.Generate('normal');
+        // Run a preview after real prompt assembly, before background admission.
+        admission.stage = 'background';
+        const preview = async (_, dryRun) => {
+            if (dryRun) return;
+            host.eventSource.removeListener(host.event_types.GENERATE_AFTER_DATA, preview);
+            const attempts = admission.attempts;
+            await host.Generate('normal', {}, true);
+            if (admission.attempts !== attempts) throw Error('Preview dispatched a request');
+            admission.previews++;
+        };
+        if (overlapPreview) host.eventSource.on(host.event_types.GENERATE_AFTER_DATA, preview);
+        const previous = events.length;
+        const attempts = admission.attempts;
+        try {
+            await host.Generate('normal');
+        } finally {
+            host.eventSource.removeListener(host.event_types.GENERATE_AFTER_DATA, preview);
+        }
+        if (overlapPreview && admission.previews !== 1) throw Error('Expected exactly one nested preview');
+        if (admission.attempts !== attempts + 1 || events.length !== previous + 1 || !events[previous][1]) throw Error('Background dispatch missing after prompt assembly');
+        admission.stage = 'tools';
         const { ToolManager } = await import('/scripts/tool-calling.js');
         const { oai_settings } = await import('/scripts/openai.js');
         accountStorage.setItem('background_generation', 'false');
@@ -96,7 +118,7 @@ async function probe(api, plugins) {
         return { events, tools, blocked, rows, groupRows, saves, changes };
     } catch (error) {
         // Only synthetic event/receipt diagnostics; never dump prompts or model data.
-        throw Error(JSON.stringify({ name: error?.name, code: error?.cause?.code ?? error?.error?.code, events, saves, changes }));
+        throw Error(JSON.stringify({ name: error?.name, code: error?.cause?.code ?? error?.error?.code, admission, events, saves, changes }));
     } finally {
         host.eventSource.removeListener(host.event_types.CHAT_CHANGED, onChange);
         window.fetch = original;
@@ -408,7 +430,7 @@ export async function browserTest(base, api, calls) {
             })()`);
             console.log('Loaded plugin modules', modules);
         }
-        const result = await run(`(${probe})(${JSON.stringify(api)}, ${process.argv.includes('--plugins')})`);
+        const result = await run(`(${probe})(${JSON.stringify(api)}, ${process.argv.includes('--plugins')}, ${process.argv.includes('--overlap-preview')})`);
         console.log('Chrome', result.events, result.rows.length, 'upstream', calls.length - start, 'tools', result.tools);
         assert.deepEqual(result.events, [['aux', false, 200], ['chat', false, 200], ['chat', false, 200], ['chat', true, 200], ['chat', false, 200], ['chat', false, 200], ['group', false, 200]]);
         assert.equal(result.tools, 1);

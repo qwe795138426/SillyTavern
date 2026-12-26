@@ -32,6 +32,7 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
         // A retained dependency promise needs only ownership and freshness.
         tasks.set(task.promise, { account: task.account, completed: task.completed, done: true });
         task.signal?.removeEventListener('abort', task.cancel);
+        if (task.resumeTimer !== undefined) clearTimeout(task.resumeTimer);
         task.stop.abort();
         task.group.delete(task);
         if (!task.group.size) accounts.delete(task.account);
@@ -76,14 +77,15 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
             if (task.lane === 'cpu' && typeof result?.resume === 'function') {
                 task.run = result.resume;
                 task.state = 'yielded';
-                pump(task.group);
-                setTimeout(() => {
+                task.resumeTimer = setTimeout(() => {
+                    task.resumeTimer = undefined;
                     if (task.done) return;
                     task.state = 'queued';
                     task.queued = now();
                     task.order = ++sequence;
                     pump(task.group);
                 }, 0);
+                pump(task.group);
                 return;
             }
             finish(task, 'succeeded', result);
@@ -92,7 +94,7 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
         }
     }
 
-    async function waitFor(task, { promise, timeout = 5000, optional = false, maxAge = Infinity }) {
+    async function waitFor(task, { promise, timeout, optional, maxAge }) {
         const dep = tasks.get(promise);
         if (!dep || dep.account !== task.account) throw error('INVALID_DEPENDENCY');
         task.dependencies.push(dep);
@@ -117,9 +119,7 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
 
     function run(account, spec, fn) {
         const { kind, lane, channel, target, priority = 0, signal, depends = [], refresh: request } = spec;
-        // Read extension-owned descriptors before observing queue capacity.
         if (!Array.isArray(depends) || typeof fn !== 'function') return Promise.reject(error('INVALID_TASK'));
-        const inputs = Array.from(depends);
         const refresh = request && { key: request.key, version: request.version, fields: request.fields };
         if (refresh && Array.isArray(refresh.fields)) refresh.fields = [...refresh.fields];
         const ordered = kind === 'write' || kind === 'transform';
@@ -127,6 +127,14 @@ export function createRuntimeScheduler({ limits = {}, queueLimit = 16, ageMs = 1
             || (ordered && !target) || (kind === 'charge' && (lane !== 'model' || !channel))
             || (refresh && (kind !== 'read' || !Array.isArray(refresh.fields))) || !Number.isInteger(priority) || priority < 0 || priority > 3) {
             return Promise.reject(error('INVALID_TASK'));
+        }
+        // A getter can abort this submission or submit an ordered predecessor on the same target.
+        let inputs;
+        try {
+            inputs = Array.from(depends, ({ promise, timeout = 5000, optional = false, maxAge = Infinity }) =>
+                ({ promise, timeout, optional, maxAge }));
+        } catch (err) {
+            return rejectBeforeQueue(account, err);
         }
         if (signal?.aborted) return rejectBeforeQueue(account, signal.reason);
         const group = accounts.get(account) ?? new Set();

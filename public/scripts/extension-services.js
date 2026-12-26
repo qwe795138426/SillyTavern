@@ -567,9 +567,13 @@ export function mountServiceCenter(host) {
     (document.getElementById('extensions_settings') ?? document.body).prepend(open);
     document.body.append(dialog);
     return () => {
-        unsubscribe?.();
-        dialog.close();
-        dialog.remove();
-        open.remove();
+        try {
+            unsubscribe?.();
+            unsubscribe = undefined;
+            dialog.close();
+        } finally {
+            dialog.remove();
+            open.remove();
+        }
     };
 }

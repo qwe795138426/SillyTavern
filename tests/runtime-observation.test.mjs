@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { parse } from '@adobe/css-tools';
-import { createExtensionServices } from '../public/scripts/extension-services.js';
+import { createExtensionServices, mountServiceCenter } from '../public/scripts/extension-services.js';
 import { subscribeBackgroundPolling } from '../public/scripts/util/background-polling.js';
 
 test('interface CSS parses and respects user stylesheet precedence', () => {
@@ -11,6 +11,25 @@ test('interface CSS parses and respects user stylesheet precedence', () => {
     const { stylesheet } = parse(css);
     assert.deepEqual(stylesheet.parsingErrors, []);
     assert.match(html, /href="css\/interface\.css">\s*<link [^>]*href="css\/user\.css">/);
+});
+
+test('a failed native close cannot strand either service center node', t => {
+    const mounted = new Set();
+    const add = node => mounted.add(node);
+    globalThis.document = {
+        body: { prepend: add, append: add },
+        getElementById: () => null,
+        createElement: () => Object.assign(new EventTarget(), {
+            dataset: {}, setAttribute() {}, append() {},
+            close() { throw Error('synthetic close'); },
+            remove() { mounted.delete(this); },
+        }),
+    };
+    t.after(() => { delete globalThis.document; });
+    const unmount = mountServiceCenter({});
+    assert.equal(mounted.size, 2);
+    assert.throws(unmount, /synthetic close/);
+    assert.equal(mounted.size, 0);
 });
 
 test('service invalidations are host-only, coalesced and detached before delivery', async () => {
