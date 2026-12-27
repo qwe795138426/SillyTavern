@@ -1,0 +1,20 @@
+[Unit]
+Description=SillyTavern
+StartLimitIntervalSec=5min
+StartLimitBurst=3
+
+[Service]
+WorkingDirectory=@ROOT@
+Environment=ST_RUNTIME=bun
+Environment=SILLYTAVERN_ENABLESERVERPLUGINSAUTOUPDATE=false
+Environment=npm_config_offline=true
+ExecCondition=/usr/bin/test -d node_modules/express
+ExecStart=/usr/bin/bash ./start.sh
+Restart=on-failure
+RestartSec=30s
+KillSignal=SIGTERM
+TimeoutStopSec=infinity
+SendSIGKILL=no
+
+[Install]
+WantedBy=default.target
