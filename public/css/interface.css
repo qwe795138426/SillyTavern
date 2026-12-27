@@ -100,6 +100,65 @@
     border-color: var(--st-ui-line);
 }
 
+/* Let the toolbar wrap before squeezing its flex1 title down to a single letter. */
+:where(.extensions_block > .flex-container:first-child) > :is(h3, .checkbox_label, .menu_button) {
+    flex-basis: auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+:where(.extensions_block > .flex-container:first-child) > .checkbox_label {
+    align-items: center;
+}
+
+:where(.extensions_block > .flex-container:first-child) > .menu_button {
+    margin-block: 0;
+}
+
+/* Keep the existing flex split and mobile stacking independent of header length. */
+.extensions_block > :where(#extensions_settings, #extensions_settings2, #extension_search_bar) {
+    min-width: 0;
+}
+
+:where(#extensions_settings, #extensions_settings2) .inline-drawer-header {
+    column-gap: var(--st-ui-gap);
+    overflow-wrap: anywhere;
+}
+
+.extensions_block > :where(#extension_search_bar) {
+    flex-basis: 100%;
+}
+
+:where(#extension_search).text_pole {
+    margin-block: 0;
+    padding: 0.4em var(--st-ui-gap);
+}
+
+#extension_search_results {
+    max-height: min(15em, 30dvh);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+}
+
+:where(#extension_search_results) > button {
+    width: 100%;
+    margin-block-start: calc(var(--st-ui-gap) / 2);
+    padding: 0.4em var(--st-ui-gap);
+    text-align: start;
+    white-space: normal;
+    color: var(--SmartThemeBodyColor);
+    background-color: var(--st-ui-wash);
+    border: 1px solid var(--st-ui-line);
+    border-radius: var(--st-ui-radius);
+    cursor: pointer;
+}
+
+:where(#extension_search_results) > button:is(:hover, :focus-visible) {
+    border-color: var(--st-ui-accent);
+    background-color: var(--st-ui-highlight);
+}
+
 :where(.drawer-content, .popup) :is(.text_pole, .menu_button) {
     border-radius: var(--st-ui-radius);
     border-color: var(--st-ui-line);
@@ -425,6 +484,11 @@ body:not(.no-blur) #runtime_services:not(.popup)::backdrop {
         font-size: min(var(--topBarIconSize), 7vw);
     }
 
+    :where(.extensions_block > .flex-container:first-child) > .menu_button {
+        flex: 1 1 calc(50% - var(--st-ui-gap));
+        align-self: stretch;
+    }
+
     :is(#task_panel, #runtime_services) {
         padding: var(--st-ui-gap);
     }
@@ -464,6 +528,8 @@ body:not(.no-blur) #runtime_services:not(.popup)::backdrop {
         height: 100%;
     }
 
+    :where(.extensions_block > .flex-container:first-child) > :is(.checkbox_label, .menu_button),
+    :where(#extension_search_bar) :is(input, button),
     :is(#extensions_settings, #extensions_settings2) :is(.inline-drawer-toggle.inline-drawer-header, .checkbox_label, .menu_button),
     #top-settings-holder .stcm--btn.menu_button,
     .popup-controls .menu_button,

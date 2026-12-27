@@ -390,6 +390,8 @@
     "Custom model (optional)": "自定义模型（选填）",
     "Featherless Model Selection": "Featherless 模型选择",
     "Search...": "搜索...",
+    "Search extensions": "搜索扩展设置",
+    "No matching extensions": "未找到匹配的扩展",
     "Search": "搜索",
     "Date Asc": "日期顺序",
     "Date Desc": "日期倒序",
