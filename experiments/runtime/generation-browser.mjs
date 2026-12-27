@@ -60,6 +60,18 @@ async function probe(api, plugins, overlapPreview) {
         document.getElementById('send_textarea').value = 'question2';
         // Run a preview after real prompt assembly, before background admission.
         admission.stage = 'background';
+        // A late settings refresh in the hidden Chat Completion form must
+        // not invalidate the selected Kobold connection.
+        // Keep the selected option consistent with the mock tool provider
+        // below, including when an extension replays the change event.
+        $('#chat_completion_source').val('custom').trigger('change');
+        const checkpoint = stage => () => { admission.stage = stage; };
+        const steps = [
+            [host.event_types.GENERATION_STARTED, checkpoint('started')],
+            [host.event_types.GENERATION_AFTER_COMMANDS, checkpoint('commands')],
+            [host.event_types.GENERATE_AFTER_DATA, checkpoint('assembled')],
+        ];
+        for (const [event, listener] of steps) host.eventSource.on(event, listener);
         const preview = async (_, dryRun) => {
             if (dryRun) return;
             host.eventSource.removeListener(host.event_types.GENERATE_AFTER_DATA, preview);
@@ -74,6 +86,11 @@ async function probe(api, plugins, overlapPreview) {
         try {
             await host.Generate('normal');
         } finally {
+            for (const [event, listener] of steps) host.eventSource.removeListener(event, listener);
+            admission.offline = host.online_status === 'no_connection';
+            admission.canStream = kai_flags.can_use_streaming === true;
+            admission.pending = Boolean(document.getElementById('background_generation_status'));
+            admission.draft = document.getElementById('send_textarea').value === 'question2';
             host.eventSource.removeListener(host.event_types.GENERATE_AFTER_DATA, preview);
         }
         if (overlapPreview && admission.previews !== 1) throw Error('Expected exactly one nested preview');

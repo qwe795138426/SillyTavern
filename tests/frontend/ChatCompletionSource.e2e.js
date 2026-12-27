@@ -2,6 +2,23 @@ import { readFileSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { testSetup } from './frontent-test-utils.js';
 
+test('refreshing an inactive Chat Completion source leaves the active API connected', async ({ page }) => {
+    await testSetup.awaitST({ page });
+    await page.waitForFunction(() => {
+        const { eventSource, eventTypes } = SillyTavern.getContext();
+        return eventSource.autoFireLastArgs.has(eventTypes.APP_READY);
+    });
+    const status = await page.evaluate(async () => {
+        const host = await import('/script.js');
+        host.changeMainAPI('kobold');
+        host.setOnlineStatus('fixture');
+        const signal = host.abortStatusCheck.signal;
+        document.getElementById('chat_completion_source').dispatchEvent(new Event('change', { bubbles: true }));
+        return { online: host.online_status, aborted: signal.aborted };
+    });
+    expect(status).toEqual({ online: 'fixture', aborted: false });
+});
+
 test('switching to Google AI Studio finishes the new status check', async ({ page }) => {
     const settings = JSON.parse(readFileSync(new URL('../../default/content/settings.json', import.meta.url), 'utf8'));
     settings.firstRun = false;
