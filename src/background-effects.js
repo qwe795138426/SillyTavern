@@ -137,7 +137,7 @@ function store(file, record) {
 
 // Called in the synchronous chat commit section. Only a validated generation
 // can issue a receipt. Imported/copied tags never grant execution rights.
-export function recordEffects(user, file, history, before, version, job) {
+export function recordEffects(user, file, history, before, version, job, { reconciling = false } = {}) {
     if (!user || !history.length) return;
     const target = receiptFile(user, file);
     try {
@@ -150,6 +150,9 @@ export function recordEffects(user, file, history, before, version, job) {
                 // Startup can replay a commit intent after the receipt was written.
                 const prior = read(target);
                 if (prior?.version === version && prior.reply === reply) return;
+                // Identical bytes can replace a file after a grant was consumed.
+                // Startup may only supersede a receipt for the known pre-commit version.
+                if (reconciling && prior !== undefined && (!before || prior?.version !== before)) return;
                 const turn = hash([history[0]?.chat_metadata?.integrity, history.length]);
                 if (!allowed.length && !prior?.ranges) return;
                 store(target, { ...chatLabel(file), turn, version, reply, allowed, tasks: {}, ranges: prior?.ranges });

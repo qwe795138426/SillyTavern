@@ -254,7 +254,9 @@ export async function reconcileJobs(user, target, getVersion) {
                 // at commit, before issuing any rights from an earlier snapshot.
                 const latest = getVersion(file);
                 if (latest !== version) state = 'interrupted';
-                if (state === 'saved') recordEffects(user, file, history, current.version, version, { meta: current });
+                if (state === 'saved') {
+                    recordEffects(user, file, history, current.version, version, { meta: current }, { reconciling: true });
+                }
                 return { record: terminal(current, state, latest, state === 'interrupted' ? 'restart' : undefined) };
             });
         } catch {
