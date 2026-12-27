@@ -55,8 +55,8 @@ function captureReadOwner(binding, headers) {
     };
 }
 
-function scheduleRead(binding, signal, query) {
-    return binding.scheduler.run(binding.account, { kind: 'read', lane: 'interactive', priority: 2, signal }, query);
+function scheduleRead(binding, signal, query, idle = false) {
+    return binding.scheduler.run(binding.account, { kind: 'read', lane: 'interactive', priority: idle ? 1 : 2, signal }, query);
 }
 
 /**
@@ -840,6 +840,9 @@ function watch() {
             }
         }
     }
+    function isIdleStatus(job) {
+        return !!job?.version && (job.state === 'none' || job.state === 'saved') && job.version === getChatVersion() && !isGenerating();
+    }
     async function poll() {
         if (!sameChat() || updating) return;
         const signal = polling.signal;
@@ -851,7 +854,8 @@ function watch() {
             const query = () => {
                 if (!signal.aborted && sameChat()) return request(dest, 'status', signal, headers);
             };
-            const job = binding ? await scheduleRead(binding, signal, query) : await query();
+            // A local save or generation can invalidate the last idle result between polls.
+            const job = binding ? await scheduleRead(binding, signal, query, isIdleStatus(idleJob)) : await query();
             if (signal.aborted || !sameChat()) return;
             if (!ownsSession()) {
                 if (getChatVersion()) watchClock.schedule(watch, 1500);
@@ -860,7 +864,7 @@ function watch() {
             failures = 0;
             // Keep cross-device discovery alive, backing off only while the
             // same idle result still matches the loaded chat version.
-            const idle = (job.state === 'none' || job.state === 'saved') && job.version && job.version === getChatVersion() && !isGenerating();
+            const idle = isIdleStatus(job);
             idleDelay = idle && idleJob?.state === job.state && idleJob.id === job.id && idleJob.version === job.version
                 ? Math.min(60000, idleDelay * 2) : 15000;
             idleJob = idle ? job : undefined;

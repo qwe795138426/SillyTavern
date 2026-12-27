@@ -92,6 +92,7 @@ function page(getRequestHeaders = () => ({ test: 'status' })) {
     });
     const window = Object.assign(new EventTarget(), { confirm: () => true });
     const timers = new Map(), calls = [], handlers = [];
+    const chatState = { version: 'v1', generating: false };
     let time = 0, seq = 0;
     const scope = {
         Response: TaskResponse, globalThis: { location: { origin } }, testBus: pageBus,
@@ -102,15 +103,16 @@ function page(getRequestHeaders = () => ({ test: 'status' })) {
         chat: [], characters: [{ avatar: 'A.png', chat: 'a' }], this_chid: 0, selected_group: null,
         eventSource: { on(type, fn) { if (type === 'changed') handlers.push(fn); } }, event_types: { CHAT_CHANGED: 'changed' },
         accountStorage: { getItem() {} }, getRequestHeaders, captureChatSession: () => () => true,
-        getChatVersion: () => 'v1', isGenerating: () => false, syncRemoteChat() {},
+        getChatVersion: () => chatState.version, isGenerating: () => chatState.generating, syncRemoteChat() {},
         async fetch(url, options) {
             const { promise, resolve, reject } = Promise.withResolvers();
-            calls.push({ time, url, ...options, reject, resolve, body: JSON.parse(options.body), answer: data => resolve(url.endsWith('/tasks') ? new TaskResponse(JSON.stringify(data)) : { ok: true, headers: { get: () => 'v1' }, json: () => data }) });
+            calls.push({ time, url, ...options, reject, resolve, body: JSON.parse(options.body),
+                answer: (data, version = 'v1') => resolve(url.endsWith('/tasks') ? new TaskResponse(JSON.stringify(data)) : { ok: true, headers: { get: () => version }, json: () => data }) });
             return promise; // deliberately ignore abort, even after a fresh request starts
         },
     };
     const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { diagnostics, initTaskPanel, initBackgroundGeneration, installBackgroundScheduling, fetchBackgroundTaskList, mountServiceCenter };`)(...Object.values(scope));
-    return { ...api, ...scope, entry, find, timers, calls, handlers,
+    return { ...api, ...scope, entry, find, timers, calls, handlers, chatState,
         init() { api.initBackgroundGeneration(); api.initTaskPanel(() => ({ test: 'list' })); },
         hide(hidden) { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); },
         async advance(ms) {
@@ -451,7 +453,7 @@ function scheduledPage(t, statusOnly = true, queueLimit = 16) {
     const headers = { 'X-CSRF-Token': 'session', 'X-ST-Generation': 'first' };
     const p = page(() => headers);
     exposeTasks(t, p);
-    const scheduler = createRuntimeScheduler({ limits: { interactive: 1 }, queueLimit, now: () => 0 });
+    const scheduler = createRuntimeScheduler({ limits: { interactive: 1 }, queueLimit, now: p.performance.now });
     const owner = { account: 'one' };
     const install = () => {
         const release = p.installBackgroundScheduling({ scheduler, statusOnly, getAccount: () => owner.account });
@@ -466,6 +468,75 @@ function scheduledPage(t, statusOnly = true, queueLimit = 16) {
     const read = signal => pageBus.api.call('st.server', 'tasks', { page: 3 }, { signal });
     return { ...p, headers, scheduler, owner, install, release: install(), block, read };
 }
+
+for (const state of ['none', 'saved']) test(`confirmed idle status (${state}) yields to a task list but ages ahead of newer reads`, async t => {
+    const p = scheduledPage(t);
+    p.initBackgroundGeneration();
+    p.calls[0].answer({ state });
+    await tick();
+    const unblock = p.block();
+    await p.advance(15000);
+    const first = p.read();
+    await tick();
+    assert.equal(p.scheduler.size(), 3);
+    assert.equal(p.calls.length, 1);
+    await unblock();
+
+    // The waiting poll gains one priority point while the first list holds the slot.
+    await p.advance(1000);
+    const later = p.read();
+    await tick();
+    for (let i = 1; i <= 3; i++) {
+        const call = p.calls[i];
+        call.answer(call.body.action === 'status' ? { state } : list(`result-${i}`));
+        await tick();
+    }
+    await p.advance(29999);
+    assert.deepEqual(p.calls.map(c => [c.time, c.url, c.body.action]), [
+        [0, endpoint, 'status'], [15000, endpoint + '/tasks', 'list'],
+        [16000, endpoint, 'status'], [16000, endpoint + '/tasks', 'list'],
+    ]);
+    assert.deepEqual(await Promise.all([first, later]), [list('result-1'), list('result-3')]);
+    assert.equal(p.scheduler.size(), 0);
+    p.hide(true);
+});
+
+test('first, active and unconfirmed status polls retain FIFO order with task lists', async t => {
+    const p = scheduledPage(t, false);
+    async function statusFirst(delay, job, version = 'v1') {
+        const start = p.calls.length;
+        const unblock = p.block();
+        if (delay) await p.advance(delay);
+        else p.initBackgroundGeneration();
+        const read = p.read();
+        await tick();
+        assert.equal(p.scheduler.size(), 3);
+        await unblock();
+        const status = p.calls[start];
+        assert.equal(status.body.action, 'status');
+        status.answer(job, version);
+        await tick();
+        p.calls[start + 1].answer(list('tasks'));
+        assert.deepEqual(await read, list('tasks'));
+        assert.deepEqual(p.calls.slice(start).map(c => c.body.action), ['status', 'list']);
+        assert.equal(p.scheduler.size(), 0);
+    }
+    await statusFirst(0, { state: 'running', id: 'job' });
+    await statusFirst(1500, { state: 'none' }, null);
+    await statusFirst(15000, { state: 'saved' }, 'remote');
+    await statusFirst(15000, { state: 'none' });
+    p.chatState.generating = true;
+    await statusFirst(15000, { state: 'none' });
+    p.chatState.generating = false;
+    await statusFirst(15000, { state: 'none' });
+    p.chatState.version = 'v2';
+    await statusFirst(15000, { state: 'none' }, 'v2');
+    await p.advance(15000);
+    p.calls.at(-1).reject(Error('offline'));
+    await tick();
+    await statusFirst(4000, { state: 'none' }, 'v2');
+    p.hide(true);
+});
 
 for (const statusOnly of [false, true]) test(`task lists queue behind status without sharing headers or results (statusOnly: ${statusOnly})`, async t => {
     const p = scheduledPage(t, statusOnly);
