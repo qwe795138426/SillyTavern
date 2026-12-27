@@ -396,22 +396,30 @@ const actions = { scheduled: '已安排重查', executed: '已发起重查', pau
 
 const listPath = '/api/background-generation/tasks';
 
+// The bus defers handlers. A retry may have lost its original owner between
+// the panel's deadline check and this scheduler admission.
+export function assertTaskReadActive(page, callerSignal) {
+    const read = listReads.get(callerSignal);
+    if (read?.previous && !read.previous.ready(page, read.getRequestHeaders, read.bus)) throw Error('Inactive task read');
+}
+
 // Only the list transport can bind evidence to a read. Neither reports nor bus
 // payloads receive the private signal created by the request owner.
 /**
  * @param {number} page Task page
  * @param {HeadersInit} headers Host request headers
- * @param {{signal:AbortSignal, id?:number, callerSignal?:AbortSignal}} context Bus or direct request
+ * @param {{signal:AbortSignal, id?:number, callerSignal?:AbortSignal, ownsRead?:() => boolean}} context Bus or direct request
  * @returns {Promise<object>} Validated task list
  */
-export async function fetchTaskList(page, headers, { signal, id, callerSignal }) {
+export async function fetchTaskList(page, headers, { signal, id, callerSignal, ownsRead }) {
     if (!Number.isSafeInteger(page) || page < 0) throw new Error('Invalid page');
     const ownsScope = captureRuntimeScope();
     const read = listReads.get(callerSignal);
+    if (read) read.ownsRead = ownsRead;
     const options = { method: 'POST', headers: new Headers(headers), signal, cache: 'no-store', body: JSON.stringify({ action: 'list', page }) };
     let response;
     function failure(error, reason) {
-        if (!ownsScope()) return;
+        if (!ownsScope() || (ownsRead && !ownsRead())) return;
         const owner = !response || localListResponse(response) ? read : undefined;
         const item = record({ component: 'tasks', stage: 'list', reason, outcome: 'failed', response, error }, false, owner);
         if (item && Number.isSafeInteger(id)) {
@@ -425,7 +433,7 @@ export async function fetchTaskList(page, headers, { signal, id, callerSignal })
     signal.throwIfAborted();
     signal.addEventListener('abort', timeout, { once: true });
     try {
-        if (read?.previous && !read.previous.ready(page, read.getRequestHeaders, read.bus)) throw Error('Inactive task read');
+        assertTaskReadActive(page, callerSignal);
         const pending = fetch(listPath, options);
         read?.previous?.execute();
         response = await pending;
@@ -498,7 +506,7 @@ export async function requestTaskList(page, getRequestHeaders, signal, bus, plan
     }
 }
 
-function listPlan({ item, delayMs, retain, prefix, signal, page, getRequestHeaders, bus }) {
+function listPlan({ item, delayMs, retain, prefix, signal, page, getRequestHeaders, bus, ownsRead }) {
     const lifetime = new AbortController();
     let current = item, deadline, clock, due = false, stale = false;
     function update(state, wait) {
@@ -550,7 +558,7 @@ function listPlan({ item, delayMs, retain, prefix, signal, page, getRequestHeade
     listPlans.set(plan, {
         signal: lifetime.signal, retries: item.retries + 1,
         ready: (target, headers, transport) => target === page && headers === getRequestHeaders && transport === bus
-            && current.action === 'scheduled' && due && !signal.aborted && performance.now() >= deadline && clock.active,
+            && (!ownsRead || ownsRead()) && current.action === 'scheduled' && due && !signal.aborted && performance.now() >= deadline && clock.active,
         execute: () => update('executed'),
         confirm: () => current.action === 'executed' && update('recovered'),
     });

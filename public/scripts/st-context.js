@@ -123,9 +123,9 @@ import { IGNORE_SYMBOL } from './constants.js';
 import { macros } from './macros/macro-system.js';
 import { MessageFormatter } from './message-formatter.js';
 import { listActions, registerAction } from './actions.js';
-import { registerBackgroundEffect, schedulePluginEffects } from './background-generation.js';
+import { fetchBackgroundTaskList as fetchTaskList, registerBackgroundEffect, schedulePluginEffects } from './background-generation.js';
 import { pageBus } from './util/runtime-bus.js';
-import { runtimeErrors, fetchTaskList } from './runtime-errors.js';
+import { runtimeErrors } from './runtime-errors.js';
 
 pageBus.expose('st.server', 1, {
     async tasks({ page = 0 } = {}, context) {

@@ -950,12 +950,13 @@ async function firstLoadInit() {
     await eventSource.emit(event_types.APP_INITIALIZED);
     await initLoaderHandle.hide();
     await fixViewport();
+    // Establish the new scope before the background watcher captures it.
+    eventSource.on(event_types.CHAT_CHANGED, () => invalidateRuntimeScope());
     initBackgroundGeneration();
     initTaskPanel(getRequestHeaders, pageBus.api, {
         scope: () => accountsEnabled && !currentUser?.handle ? undefined : JSON.stringify([currentUser?.handle, token, chatLoadGeneration, chatLoadCount, selected_group, !selected_group && characters[this_chid]?.avatar, getCurrentChatId()]),
         gatewayReview: () => unknownTurns.review(),
     });
-    eventSource.on(event_types.CHAT_CHANGED, () => invalidateRuntimeScope());
     await eventSource.emit(event_types.APP_READY);
 }
 

@@ -1,3 +1,4 @@
+import { createRuntimeScheduler } from '../public/scripts/util/runtime-scheduler.js';
 import { pageBus, runtimeEvents } from '../public/scripts/util/runtime-bus.js';
 // Synthetic DOM and deterministic monotonic time; exercise both real clients together.
 import assert from 'node:assert/strict';
@@ -13,9 +14,9 @@ const source = `${body('util/background-polling')}
 const diagnostics = (() => {
     ${body('util/provider-reason')}
     ${body('runtime-errors').replace("await import('./util/runtime-bus.js')", '{ pageBus: testBus }')}
-    return { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList, fetchTaskList };
+    return { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList, fetchTaskList, assertTaskReadActive };
 })();
-const { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList } = diagnostics;
+const { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList, fetchTaskList, assertTaskReadActive } = diagnostics;
 ${body('background-generation')}
 ${body('task-panel')}`;
 const origin = 'http://127.0.0.1';
@@ -25,7 +26,7 @@ class TaskResponse extends Response {
     get headers() { return super.headers; }
 }
 
-function page() {
+function page(getRequestHeaders = () => ({ test: 'status' })) {
     class Node extends EventTarget {
         children = [];
         style = {};
@@ -59,7 +60,7 @@ function page() {
         toastr: { warning() {} },
         chat: [], characters: [{ avatar: 'A.png', chat: 'a' }], this_chid: 0, selected_group: null,
         eventSource: { on(type, fn) { if (type === 'changed') handlers.push(fn); } }, event_types: { CHAT_CHANGED: 'changed' },
-        accountStorage: { getItem() {} }, getRequestHeaders: () => ({ test: 'status' }), captureChatSession: () => () => true,
+        accountStorage: { getItem() {} }, getRequestHeaders, captureChatSession: () => () => true,
         getChatVersion: () => 'v1', isGenerating: () => false, syncRemoteChat() {},
         async fetch(url, options) {
             const { promise, resolve, reject } = Promise.withResolvers();
@@ -67,7 +68,7 @@ function page() {
             return promise; // deliberately ignore abort, even after a fresh request starts
         },
     };
-    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { diagnostics, initTaskPanel, initBackgroundGeneration, installBackgroundScheduling };`)(...Object.values(scope));
+    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { diagnostics, initTaskPanel, initBackgroundGeneration, installBackgroundScheduling, fetchBackgroundTaskList };`)(...Object.values(scope));
     return { ...api, ...scope, entry, find, timers, calls, handlers,
         init() { api.initBackgroundGeneration(); api.initTaskPanel(() => ({ test: 'list' })); },
         hide(hidden) { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); },
@@ -397,15 +398,242 @@ test('an explicit review rejection remains visible after the follow-up list and 
     assert.equal(p.calls.filter(c => c.body.action === 'review').length, 1);
 });
 
+function exposeTasks(t, p, headers = p.getRequestHeaders) {
+    const source = readFileSync(new URL('../public/scripts/st-context.js', import.meta.url), 'utf8');
+    assert.match(source, /import .*fetchBackgroundTaskList as fetchTaskList.* from '\.\/background-generation\.js'/);
+    const start = source.indexOf("pageBus.expose('st.server'");
+    const registration = Function('pageBus', 'fetchTaskList', 'getRequestHeaders', 'return ' + source.slice(start, source.indexOf('\n});', start) + 4))(pageBus, p.fetchBackgroundTaskList, headers);
+    t.after(registration.dispose);
+}
+
+function scheduledPage(t, statusOnly = true, queueLimit = 16) {
+    const headers = { 'X-CSRF-Token': 'session', 'X-ST-Generation': 'first' };
+    const p = page(() => headers);
+    exposeTasks(t, p);
+    const scheduler = createRuntimeScheduler({ limits: { interactive: 1 }, queueLimit, now: () => 0 });
+    const owner = { account: 'one' };
+    const install = () => {
+        const release = p.installBackgroundScheduling({ scheduler, statusOnly, getAccount: () => owner.account });
+        t.after(release);
+        return release;
+    };
+    const block = () => {
+        const gate = Promise.withResolvers();
+        const done = scheduler.run('one', { kind: 'read', lane: 'interactive' }, () => gate.promise);
+        return () => { gate.resolve(); return done; };
+    };
+    const read = signal => pageBus.api.call('st.server', 'tasks', { page: 3 }, { signal });
+    return { ...p, headers, scheduler, owner, install, release: install(), block, read };
+}
+
+for (const statusOnly of [false, true]) test(`task lists queue behind status without sharing headers or results (statusOnly: ${statusOnly})`, async t => {
+    const p = scheduledPage(t, statusOnly);
+    p.initBackgroundGeneration();
+    const first = p.read();
+    await tick();
+    p.headers['X-ST-Generation'] = 'second';
+    const second = p.read();
+    await tick();
+    p.headers['X-ST-Generation'] = 'third';
+    assert.equal(p.scheduler.size(), 3);
+    assert.deepEqual(p.calls.map(call => call.body.action), ['status']);
+    p.calls[0].answer(idle);
+    await tick();
+    assert.equal(p.calls.length, 2);
+    p.calls[1].answer(list('first'));
+    assert.deepEqual(await first, list('first'));
+    p.calls[2].answer(list('second'));
+    assert.deepEqual(await second, list('second'));
+    assert.deepEqual(p.calls.slice(1).map(call => [call.body, call.headers.get('X-ST-Generation')]),
+        ['first', 'second'].map(id => [{ action: 'list', page: 3 }, id]));
+    assert.notEqual(p.calls[1].signal, p.calls[2].signal);
+    assert.equal(p.scheduler.size(), 0);
+    p.hide(true);
+});
+
+for (const phase of ['queued', 'running']) for (const change of ['abort', 'uninstall', 'replace', 'account', 'scope', 'csrf']) {
+    test(`task list ${phase}: reject after ${change}`, async t => {
+        const p = scheduledPage(t);
+        const controller = new AbortController();
+        const unblock = phase === 'queued' && p.block();
+        const rejected = assert.rejects(p.read(controller.signal), { code: change === 'abort' ? 'CANCELLED' : 'HANDLER_FAILED' });
+        await tick();
+        assert.equal(p.scheduler.size(), unblock ? 2 : 1);
+        if (change === 'abort') controller.abort();
+        if (change === 'uninstall' || change === 'replace') p.release();
+        if (change === 'replace') p.install();
+        if (change === 'account') p.owner.account = 'two';
+        if (change === 'scope') p.diagnostics.invalidateRuntimeScope();
+        if (change === 'csrf') p.headers['X-CSRF-Token'] = 'changed';
+        if (unblock) {
+            if (['abort', 'uninstall', 'replace'].includes(change)) assert.equal(p.scheduler.size(), 1);
+            await unblock();
+        } else {
+            if (change === 'abort') assert.ok(p.calls[0].signal.aborted);
+            p.calls[0].answer(list('obsolete'));
+        }
+        await rejected;
+        await tick();
+        assert.equal(p.calls.length, unblock ? 0 : 1);
+        assert.equal(p.scheduler.size(), 0);
+        assert.deepEqual(p.diagnostics.recentRuntimeErrors(), []);
+    });
+}
+
+for (const change of ['account', 'csrf', 'scope']) {
+    function rotate(p) {
+        if (change === 'account') p.owner.account = 'two';
+        if (change === 'csrf') p.headers['X-CSRF-Token'] = 'next';
+        if (change === 'scope') p.diagnostics.invalidateRuntimeScope();
+    }
+
+    test(`a queued status read cannot acquire new credentials after a change of ${change}`, async t => {
+        const p = scheduledPage(t);
+        const unblock = p.block();
+        p.initBackgroundGeneration();
+        t.after(() => p.hide(true));
+        assert.equal(p.scheduler.size(), 2);
+        rotate(p);
+        await unblock();
+        await tick();
+        assert.equal(p.calls.length, 0);
+        assert.equal(p.scheduler.size(), 0);
+    });
+
+    test(`a stale watcher cannot cancel an existing job after a change of ${change}`, async t => {
+        const p = scheduledPage(t);
+        p.initBackgroundGeneration();
+        t.after(() => p.hide(true));
+        p.calls[0].answer({ state: 'running', id: 'current' });
+        await tick();
+        const cancel = p.find('停止后台生成');
+        rotate(p);
+        await p.advance(1500);
+        assert.equal(cancel.disabled, true);
+        cancel.onclick();
+        assert.equal(p.calls.length, 1);
+        assert.equal(p.scheduler.size(), 0);
+    });
+
+    test(`a failed status poll cannot reschedule after a change of ${change}`, async t => {
+        const p = scheduledPage(t);
+        p.initBackgroundGeneration();
+        t.after(() => p.hide(true));
+        rotate(p);
+        p.calls[0].reject(Error('offline'));
+        await tick();
+        await p.advance(5000);
+        assert.equal(p.calls.length, 1);
+        assert.equal(p.scheduler.size(), 0);
+    });
+
+    test(`a late list failure cannot grant retry after a change of ${change}`, async t => {
+        const p = scheduledPage(t);
+        const read = p.diagnostics.requestTaskList(0, p.getRequestHeaders, new AbortController().signal, pageBus.api);
+        await tick();
+        rotate(p);
+        p.calls[0].resolve(new TaskResponse('', { status: 503 }));
+        const result = await read;
+        assert.equal(result.plan, undefined);
+        assert.equal(p.diagnostics.recentRuntimeErrors().length, 0);
+        assert.equal(p.scheduler.size(), 0);
+    });
+}
+
+for (const change of ['csrf', 'account', 'replacement']) {
+    test(`a trusted list retry cannot cross a later ${change} change`, async t => {
+        const p = scheduledPage(t);
+        t.after(p.initTaskPanel(p.getRequestHeaders, pageBus.api));
+        p.entry.click();
+        await tick();
+        p.calls[0].resolve(new TaskResponse('', { status: 503 }));
+        await tick();
+        assert.equal(p.diagnostics.recentRuntimeErrors()[0].action, 'scheduled');
+        if (change === 'account') p.owner.account = 'next';
+        if (change === 'csrf') p.headers['X-CSRF-Token'] = 'next';
+        if (change === 'replacement') {
+            p.release();
+            p.install();
+        }
+        await p.advance(10000);
+        await tick();
+        assert.equal(p.calls.length, 1);
+        assert.equal(p.scheduler.size(), 0);
+        assert.ok(!p.diagnostics.recentRuntimeErrors().some(item => item.action === 'scheduled'));
+    });
+}
+
+test('a retry in the asynchronous bus handoff cannot occupy the replacement queue', async t => {
+    const p = scheduledPage(t, true, 1);
+    t.after(p.initTaskPanel(p.getRequestHeaders, pageBus.api));
+    p.entry.click();
+    await tick();
+    p.calls[0].resolve(new TaskResponse('', { status: 503 }));
+    await tick();
+    assert.equal(p.diagnostics.recentRuntimeErrors()[0].action, 'scheduled');
+    const advancing = p.advance(10000);
+    p.release();
+    p.install();
+    const unblock = p.block();
+    await advancing;
+    await tick();
+    const occupied = p.scheduler.size();
+    await unblock();
+    await tick();
+    assert.equal(occupied, 1);
+    assert.equal(p.calls.length, 1);
+    assert.equal(p.scheduler.size(), 0);
+});
+
+test('cancelling one task list leaves its same-page sibling queued and independently deliverable', async t => {
+    const p = scheduledPage(t);
+    const owner = new AbortController();
+    const cancelled = assert.rejects(p.read(owner.signal), { code: 'CANCELLED' });
+    const sibling = p.read();
+    await tick();
+    owner.abort();
+    await cancelled;
+    assert.equal(p.calls.length, 1);
+    assert.ok(p.calls[0].signal.aborted);
+    p.calls[0].answer(list('obsolete'));
+    await tick();
+    assert.equal(p.calls.length, 2);
+    assert.equal(p.calls[1].signal.aborted, false);
+    p.calls[1].answer(list('sibling'));
+    assert.deepEqual(await sibling, list('sibling'));
+    assert.equal(p.scheduler.size(), 0);
+});
+
+test('task list admission failure cannot claim a scheduled retry or authorize another one', async t => {
+    const p = scheduledPage(t, true, 1);
+    t.after(p.initTaskPanel(p.getRequestHeaders, pageBus.api));
+    p.entry.click();
+    await tick();
+    p.calls[0].resolve(new TaskResponse('', { status: 503 }));
+    await tick();
+    const [prior] = p.diagnostics.recentRuntimeErrors();
+    assert.equal(prior.action, 'scheduled');
+    const unblock = p.block();
+    const independent = p.read();
+    await tick();
+    await p.advance(10000);
+    const history = p.diagnostics.recentRuntimeErrors();
+    const stopped = history.find(item => item.id === prior.id);
+    assert.deepEqual([stopped.action, stopped.retries], ['stopped', 0]);
+    assert.ok(history.every(item => !item.action || item === stopped));
+    assert.equal(p.calls.length, 1);
+    await unblock();
+    p.calls[1].answer(list('independent'));
+    assert.deepEqual(await independent, list('independent'));
+    await p.advance(60000);
+    assert.equal(p.calls.length, 2);
+    assert.equal(p.scheduler.size(), 0);
+});
+
 for (const bus of [undefined, pageBus.api]) test(`list ${bus ? 'bus' : 'direct'}: stale rows, paused Retry-After and verified recovery on the shared clock`, async t => {
     const p = page();
     const headers = () => ({ test: 'list' });
-    if (bus) {
-        const source = body('st-context');
-        const start = source.indexOf("pageBus.expose('st.server'");
-        const registration = Function('pageBus', 'fetchTaskList', 'getRequestHeaders', 'return ' + source.slice(start, source.indexOf('\n});', start) + 4))(pageBus, p.diagnostics.fetchTaskList, headers);
-        t.after(registration.dispose);
-    }
+    if (bus) exposeTasks(t, p, headers);
     t.after(p.initTaskPanel(headers, bus));
     p.entry.click();
     await tick();

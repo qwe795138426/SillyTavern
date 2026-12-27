@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { subscribeBackgroundPolling } from '../public/scripts/util/background-polling.js';
+import { createRuntimeScheduler } from '../public/scripts/util/runtime-scheduler.js';
 import { pageBus } from '../public/scripts/util/runtime-bus.js';
-import { createServer } from 'node:http';
-import { requestTaskList, fetchTaskList, reportTaskFailure, recentRuntimeErrors, reportRuntimeError, runtimeErrors, subscribeRuntimeErrors } from '../public/scripts/runtime-errors.js';
+import { assertTaskReadActive, captureRuntimeScope, requestTaskList, fetchTaskList, reportTaskFailure, recentRuntimeErrors, reportRuntimeError, runtimeErrors, subscribeRuntimeErrors } from '../public/scripts/runtime-errors.js';
 
 const failure = { component: 'service', stage: 'activate', reason: 'missing', outcome: 'not_sent' };
 
@@ -322,7 +323,13 @@ test('the real bus binds panel reads, never payloads, fabricated bus failures or
     const f = await fixture(t);
     const source = readFileSync(new URL('../public/scripts/st-context.js', import.meta.url), 'utf8');
     const start = source.indexOf("pageBus.expose('st.server'");
-    Function('pageBus', 'fetchTaskList', 'getRequestHeaders', source.slice(start, source.indexOf('\n});', start) + 4))(pageBus, fetchTaskList, headers);
+    const background = readFileSync(new URL('../public/scripts/background-generation.js', import.meta.url), 'utf8')
+        .replace(/^import .*;$/gm, '').replace(/^export /gm, '');
+    const host = Function('assertTaskReadActive', 'fetchTaskList', 'captureRuntimeScope', 'getRequestHeaders', `${background}
+        return { installBackgroundScheduling, fetchBackgroundTaskList };`)(assertTaskReadActive, fetchTaskList, captureRuntimeScope, headers);
+    const registration = Function('pageBus', 'fetchTaskList', 'getRequestHeaders', 'return ' + source.slice(start, source.indexOf('\n});', start) + 4))(pageBus, host.fetchBackgroundTaskList, headers);
+    t.after(registration.dispose);
+    t.after(host.installBackgroundScheduling({ scheduler: createRuntimeScheduler(), getAccount: () => 'owner', statusOnly: true }));
     const { signal } = new AbortController();
     await assert.rejects(pageBus.api.call('st.server', 'tasks', { signal, retries: 3 }), { code: 'HANDLER_FAILED' });
     assert.equal(recentRuntimeErrors()[0].action, undefined);

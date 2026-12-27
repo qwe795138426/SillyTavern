@@ -1,4 +1,4 @@
-import { captureRuntimeScope, reportRuntimeError, reportTaskFailure, runtimeErrorFor, runtimeErrors } from './runtime-errors.js';
+import { assertTaskReadActive, captureRuntimeScope, fetchTaskList, reportRuntimeError, reportTaskFailure, runtimeErrorFor, runtimeErrors } from './runtime-errors.js';
 import { subscribeBackgroundPolling } from './util/background-polling.js';
 import { effectInput } from './util/background-effect-input.js';
 import { sha256 } from '../lib.js';
@@ -24,7 +24,7 @@ let pageEpoch = 0;
 export function installBackgroundScheduling({ scheduler, getAccount, subscribe, statusOnly = false }) {
     const account = getAccount();
     if (!account || scheduling || current) throw new Error('Cannot change background scheduling');
-    const binding = { scheduler, account, statusOnly, owns: () => getAccount() === account };
+    const binding = { scheduler, account, statusOnly, listReads: new AbortController(), owns: () => getAccount() === account };
     scheduling = binding;
     if (polling && watchClock.active) watch();
     const close = subscribe?.(account, () => {
@@ -33,9 +33,61 @@ export function installBackgroundScheduling({ scheduler, getAccount, subscribe, 
     return () => {
         if (scheduling !== binding) return;
         scheduling = undefined;
+        binding.listReads.abort();
         close?.();
         if (polling && !pageSuspended && !document.hidden) watch();
     };
+}
+
+// Both read clients share capacity, never credentials or responses.
+function captureReadOwner(binding, headers) {
+    const ownsScope = captureRuntimeScope();
+    const token = new Headers(headers).get('X-CSRF-Token');
+    let valid = true;
+    return () => {
+        try {
+            valid &&= binding === scheduling && binding.owns() && ownsScope()
+                && token === new Headers(getRequestHeaders()).get('X-CSRF-Token');
+        } catch {
+            valid = false;
+        }
+        return valid;
+    };
+}
+
+function scheduleRead(binding, signal, query) {
+    return binding.scheduler.run(binding.account, { kind: 'read', lane: 'interactive', priority: 2, signal }, query);
+}
+
+/**
+ * Host task-list transport. Even status-only installs own interactive reads.
+ * @param {number} page Task page
+ * @param {HeadersInit} headers Host headers at submission
+ * @param {{signal: AbortSignal, id: number, callerSignal?: AbortSignal}} context Built-in bus call
+ * @returns {Promise<object>} Validated task list
+ */
+export async function fetchBackgroundTaskList(page, headers, context) {
+    const binding = scheduling;
+    if (!binding) return fetchTaskList(page, headers, context);
+
+    assertTaskReadActive(page, context.callerSignal);
+    if (!binding.owns()) throw new Error('Inactive task read');
+    const snapshot = new Headers(headers);
+    const ownsRead = captureReadOwner(binding, snapshot);
+    const signal = AbortSignal.any([context.signal, binding.listReads.signal]);
+    function checkOwner() {
+        signal.throwIfAborted();
+        if (!ownsRead()) {
+            throw new Error('Inactive task read');
+        }
+    }
+    // Admission is not a transport attempt. Only fetchTaskList can record retry evidence.
+    const result = await scheduleRead(binding, signal, () => {
+        checkOwner();
+        return fetchTaskList(page, snapshot, { ...context, signal, ownsRead });
+    });
+    checkOwner();
+    return result;
 }
 
 // These hooks are deliberately separate from message/render/generation events.
@@ -627,14 +679,14 @@ function target() {
     return { avatar: character.avatar, file: character.chat };
 }
 
-async function request(meta, action = 'status', signal = undefined) {
+async function request(meta, action = 'status', signal = undefined, headers = getRequestHeaders()) {
     const ownsScope = captureRuntimeScope();
     const timeout = AbortSignal.timeout(15000);
     let response;
     try {
         response = await fetch(endpoint, {
             signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-            method: 'POST', headers: getRequestHeaders(), cache: 'no-store', keepalive: action !== 'status',
+            method: 'POST', headers, cache: 'no-store', keepalive: action !== 'status',
             body: JSON.stringify({ avatar: meta.avatar, file: meta.file, id: meta.id, action }),
         });
         if (!response.ok) throw new Error(`Background generation: ${response.status}`);
@@ -741,7 +793,17 @@ function watch() {
         interrupted = undefined;
     }
     const binding = scheduling;
-    const sameChat = () => token === revision && watchClock.active && target()?.avatar === dest.avatar && target()?.file === dest.file && binding === scheduling && (!binding || binding.owns());
+    const ownsWatch = binding ? captureReadOwner(binding, getRequestHeaders()) : () => !scheduling;
+    function sameChat() {
+        if (token !== revision || !watchClock.active || target()?.avatar !== dest.avatar || target()?.file !== dest.file) return false;
+        if (ownsWatch()) return true;
+        // Keep the generation fence and any unsaved conflict copy until the user reconciles.
+        if (panel.isConnected) {
+            label.textContent = '会话已变化，后台状态已过期。请保留草稿并重新打开聊天核对。';
+            for (const control of panel.querySelectorAll('button')) control.disabled = true;
+        }
+        return false;
+    }
     const panel = document.createElement('div');
     panel.id = 'background_generation_status';
     panel.className = 'flex-container flexFlowColumn';
@@ -784,8 +846,11 @@ function watch() {
         const ownsScope = captureRuntimeScope();
         const valid = () => !signal.aborted && sameChat() && ownsSession();
         try {
-            const query = () => request(dest, 'status', signal);
-            const job = binding ? await binding.scheduler.run(binding.account, { kind: 'read', lane: 'interactive', priority: 2, signal }, query) : await query();
+            const headers = binding ? new Headers(getRequestHeaders()) : undefined;
+            const query = () => {
+                if (!signal.aborted && sameChat()) return request(dest, 'status', signal, headers);
+            };
+            const job = binding ? await scheduleRead(binding, signal, query) : await query();
             if (signal.aborted || !sameChat()) return;
             if (!ownsSession()) {
                 if (getChatVersion()) watchClock.schedule(watch, 1500);
