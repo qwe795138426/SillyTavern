@@ -116,6 +116,8 @@ for (const width of [1280, 390, 320]) test(`runtime workspace at ${width}px`, as
     await page.keyboard.press('Escape');
     await expect(center).not.toBeVisible();
     await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: '运行时服务' })).toBeFocused();
+    await expect.poll(() => reads).toBe(before + 1);
     await expect(rows).toHaveCount(1);
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
     await expect(dialog).toHaveCount(0);

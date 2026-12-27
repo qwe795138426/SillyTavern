@@ -2,6 +2,7 @@ import { createRuntimeScheduler } from '../public/scripts/util/runtime-scheduler
 import { pageBus, runtimeEvents } from '../public/scripts/util/runtime-bus.js';
 // Synthetic DOM and deterministic monotonic time; exercise both real clients together.
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'acorn';
@@ -18,7 +19,8 @@ const diagnostics = (() => {
 })();
 const { saveFailureOutcome, captureRuntimeScope, invalidateRuntimeScope, subscribeRuntimeScope, reportTaskFailure, reportRuntimeError, runtimeErrorFor, recentRuntimeErrors, subscribeRuntimeErrors, runtimeErrors, requestTaskList, fetchTaskList, assertTaskReadActive } = diagnostics;
 ${body('background-generation')}
-${body('task-panel')}`;
+${body('task-panel')}
+${extract('scripts/extension-services', ['mountServiceCenter'])}`;
 const origin = 'http://127.0.0.1';
 class TaskResponse extends Response {
     get url() { return origin + '/api/background-generation/tasks'; }
@@ -30,24 +32,63 @@ function page(getRequestHeaders = () => ({ test: 'status' })) {
     class Node extends EventTarget {
         children = [];
         style = {};
-        setAttribute() {}
-        removeAttribute() {}
-        querySelectorAll(tag) { return this.all().filter(node => node.tag === tag); }
-        append(...children) { this.children.push(...children); }
-        replaceChildren(...children) { this.children = children; }
-        remove() { body.children = body.children.filter(child => child !== this); }
-        contains() { return false; }
-        click() { this.dispatchEvent(new Event('click')); this.onclick?.(); }
-        showModal() { this.open = true; }
-        close() { this.open = false; this.dispatchEvent(new Event('close')); }
+        dataset = {};
+        attributes = new Map();
+        focusCalls = [];
+        scrollTop = 0;
+        get isConnected() { return this === body || Boolean(this.parentNode?.isConnected); }
+        setAttribute(key, value) { this.attributes.set(key, String(value)); }
+        getAttribute(key) { return this.attributes.get(key) ?? null; }
+        removeAttribute(key) { this.attributes.delete(key); }
+        matches(selector) {
+            if (selector === 'dialog[open]') return this.tag === 'dialog' && this.open;
+            if (selector === '[data-action="close"]') return this.dataset.action === 'close';
+            return this.tag === selector;
+        }
+        querySelectorAll(selector) { return this.all().slice(1).filter(node => node.matches(selector)); }
+        querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+        closest(selector) { return this.matches(selector) ? this : this.parentNode?.closest(selector) ?? null; }
+        append(...children) {
+            for (let child of children) {
+                if (typeof child === 'string') child = Object.assign(new Node(), { textContent: child });
+                child.remove();
+                child.parentNode = this;
+                this.children.push(child);
+            }
+        }
+        prepend(...children) {
+            this.append(...children);
+            this.children.unshift(...this.children.splice(-children.length));
+        }
+        replaceChildren(...children) { this.children.slice().forEach(child => child.remove()); this.append(...children); }
+        remove() {
+            if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+            this.parentNode = undefined;
+            if (this.contains(document.activeElement)) document.activeElement = body;
+        }
+        contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+        focus(options) { this.focusCalls.push(options); document.activeElement = this; }
+        click() { if (!this.disabled) { this.dispatchEvent(new Event('click')); this.onclick?.(); } }
+        showModal() {
+            if (!this.isConnected) throw Error('Disconnected dialog');
+            this.previousFocus = document.activeElement;
+            this.open = true;
+            (this.querySelector('button') ?? this).focus();
+        }
+        close() {
+            if (!this.open) return;
+            this.open = false;
+            if (this.contains(document.activeElement)) document.activeElement = this.previousFocus?.isConnected ? this.previousFocus : body;
+            this.dispatchEvent(new Event('close'));
+        }
         all() { return [this, ...this.children.flatMap(child => child.all())]; }
     }
     const body = new Node(), entry = new Node(), checkbox = new Node();
-    const send = { before(panel) { panel.isConnected = true; body.append(panel); } };
+    const send = { before(panel) { body.append(panel); } };
     const find = text => body.all().find(item => item.textContent === text);
     const document = Object.assign(new EventTarget(), {
-        hidden: false, body, createElement: tag => Object.assign(new Node(), { tag }),
-        getElementById: id => ({ option_tasks: entry, background_generation: checkbox, send_form: send })[id] ?? body.children.find(item => item.id === id),
+        hidden: false, body, activeElement: body, createElement: tag => Object.assign(new Node(), { tag }),
+        getElementById: id => ({ option_tasks: entry, background_generation: checkbox, send_form: send })[id] ?? body.all().find(item => item.id === id),
     });
     const window = Object.assign(new EventTarget(), { confirm: () => true });
     const timers = new Map(), calls = [], handlers = [];
@@ -68,7 +109,7 @@ function page(getRequestHeaders = () => ({ test: 'status' })) {
             return promise; // deliberately ignore abort, even after a fresh request starts
         },
     };
-    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { diagnostics, initTaskPanel, initBackgroundGeneration, installBackgroundScheduling, fetchBackgroundTaskList };`)(...Object.values(scope));
+    const api = Function(...Object.keys(scope), `'use strict';\n${source}\nreturn { diagnostics, initTaskPanel, initBackgroundGeneration, installBackgroundScheduling, fetchBackgroundTaskList, mountServiceCenter };`)(...Object.values(scope));
     return { ...api, ...scope, entry, find, timers, calls, handlers,
         init() { api.initBackgroundGeneration(); api.initTaskPanel(() => ({ test: 'list' })); },
         hide(hidden) { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); },
@@ -857,6 +898,446 @@ for (const action of ['cancel', 'review']) test(`task ownership: ${action} refus
     assert.doesNotMatch(p.document.body.all().map(node => node.textContent).join('\n'), /old-|deadbeef-123/);
     assert.deepEqual(p.diagnostics.recentRuntimeErrors().map(item => [item.stage, item.status]), [[action, 403]]);
     assert.deepEqual(p.calls.map(call => call.body.action), ['list', action]);
+});
+
+function servicesPanel(t, p) {
+    t.after(p.mountServiceCenter({ diagnostics: () => [], observe: () => () => {} }));
+    return p.document.getElementById('runtime_services');
+}
+const listCalls = p => p.calls.filter(call => call.body.action === 'list');
+const openServices = p => {
+    const button = p.find('运行时服务');
+    button.focus();
+    button.click();
+    return button;
+};
+
+test('nested services preserve the task view and leave the independent generation watcher running', async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    p.initBackgroundGeneration();
+    t.after(() => p.hide(true));
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(idle);
+    listCalls(p)[0].answer(list('first'));
+    await tick();
+    p.find('下一页').click();
+    const rows = list('second');
+    rows.tasks.push({ avatar: 'A.png', file: 'attention', plugins: [], generation: { state: 'failed' } });
+    listCalls(p)[1].answer(rows);
+    await tick();
+    p.find('需关注').click();
+    const panel = p.document.getElementById('task_panel');
+    const content = panel.all().find(node => node.className === 'popup-content');
+    content.scrollTop = 123;
+    panel.scrollTop = 45;
+    const cards = content.children.slice();
+    const button = openServices(p);
+    assert.equal(services.open, true);
+    assert.equal(getEventListeners(services, 'close').length, 2);
+    assert.equal(p.timers.size, 1);
+    await p.advance(15000);
+    assert.equal(listCalls(p).length, 2);
+    assert.deepEqual(p.calls.filter(call => call.body.action === 'status').map(call => call.time), [0, 15000]);
+    p.calls.at(-1).answer({ state: 'running', id: 'job' });
+    await tick();
+    await p.advance(1500);
+    assert.deepEqual(p.calls.at(-1).body, { action: 'status', avatar: 'A.png', file: 'a', id: 'job' });
+    assert.equal(listCalls(p).length, 2);
+    assert.deepEqual(content.children, cards);
+    assert.deepEqual(cards.map(node => node.hidden), [true, false]);
+    assert.equal(p.find('需关注').getAttribute('aria-pressed'), 'true');
+    assert.equal(p.find('第 2 页').textContent, '第 2 页');
+    assert.deepEqual([content.scrollTop, panel.scrollTop], [123, 45]);
+    services.close();
+    services.dispatchEvent(new Event('close'));
+    assert.equal(getEventListeners(services, 'close').length, 1);
+    assert.equal(p.document.activeElement, button);
+    assert.deepEqual(button.focusCalls.at(-1), { preventScroll: true });
+    assert.deepEqual([content.scrollTop, panel.scrollTop], [123, 45]);
+    assert.equal(listCalls(p).length, 3);
+    assert.deepEqual(listCalls(p).at(-1).body, { action: 'list', page: 1 });
+    listCalls(p).at(-1).answer(rows);
+    await tick();
+    assert.deepEqual(content.children.map(node => node.hidden), [true, false]);
+    assert.equal(p.timers.size, 1);
+    await p.advance(5000);
+    assert.equal(listCalls(p).length, 4);
+    assert.ok(p.calls.every(call => ['list', 'status'].includes(call.body.action)));
+});
+
+for (const failure of ['missing opener', 'disconnected opener', 'missing dialog', 'disconnected dialog', 'disabled', 'no-op', 'already open']) {
+    test(`nested services do not suspend for an unsuccessful opener: ${failure}`, async t => {
+        const p = page();
+        const services = servicesPanel(t, p);
+        t.after(p.initTaskPanel(() => ({})));
+        p.entry.click();
+        p.calls[0].answer(list('visible'));
+        await tick();
+        const opener = p.document.getElementById('runtime_services_open');
+        if (failure.endsWith('opener')) opener.remove();
+        if (failure.endsWith('dialog')) services.remove();
+        if (failure.startsWith('disconnected')) {
+            const lookup = p.document.getElementById;
+            p.document.getElementById = id => id === (failure.endsWith('opener') ? opener.id : services.id)
+                ? failure.endsWith('opener') ? opener : services : lookup(id);
+        }
+        if (failure === 'disabled') opener.disabled = true;
+        if (failure === 'no-op') opener.onclick = () => {};
+        if (failure === 'already open') opener.click();
+        openServices(p);
+        await p.advance(5000);
+        assert.equal(p.calls.length, 2);
+        assert.ok(p.find('A / visible'));
+        assert.equal(getEventListeners(services, 'close').length, 1);
+        services.close();
+        assert.equal(p.calls.length, 2);
+        p.calls[1].answer(list('fresh'));
+        await tick();
+        await p.advance(5000);
+        assert.equal(p.calls.length, 3);
+    });
+}
+
+for (const order of ['close hidden', 'visible covered', 'BFCache']) test(`nested services visibility ordering: ${order}`, async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(list('visible'));
+    await tick();
+    const button = openServices(p);
+    if (order === 'BFCache') p.window.dispatchEvent(new Event('pagehide'));
+    else p.hide(true);
+    assert.ok(!p.find('A / visible'), 'document hiding still invalidates rows');
+    const focuses = button.focusCalls.length;
+    if (order === 'close hidden') {
+        services.close();
+        assert.equal(button.focusCalls.length, focuses);
+    }
+    await p.advance(60000);
+    assert.equal(p.calls.length, 1);
+    if (order === 'BFCache') p.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    else p.hide(false);
+    p.hide(false);
+    if (services.open) {
+        assert.equal(p.calls.length, 1);
+        assert.equal(p.timers.size, 0);
+        services.close();
+    }
+    services.dispatchEvent(new Event('close'));
+    p.hide(false);
+    assert.equal(p.calls.length, 2);
+    assert.equal(button.focusCalls.length, focuses + 1);
+    assert.deepEqual(button.focusCalls.at(-1), { preventScroll: true });
+    p.calls[1].answer(list('fresh'));
+    await tick();
+    await p.advance(5000);
+    assert.equal(p.calls.length, 3);
+});
+
+test('nested services reopening and queued close events cannot duplicate an in-flight read', async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(list('first'));
+    await tick();
+    openServices(p);
+    services.close();
+    assert.equal(p.calls.length, 2);
+    openServices(p);
+    // Native close events are queued; an old one can arrive after showModal.
+    services.open = false;
+    openServices(p);
+    services.dispatchEvent(new Event('close'));
+    assert.equal(getEventListeners(services, 'close').length, 2);
+    assert.equal(p.calls[1].signal.aborted, false);
+    const focused = p.document.activeElement;
+    p.calls[1].answer(list('confirmed'));
+    await tick();
+    assert.equal(p.document.activeElement, focused);
+    await p.advance(60000);
+    assert.equal(p.calls.length, 2);
+    assert.equal(p.timers.size, 0);
+    services.close();
+    assert.equal(p.calls.length, 3);
+    openServices(p);
+    services.close();
+    services.dispatchEvent(new Event('close'));
+    assert.equal(p.calls.length, 3);
+    p.calls[2].answer(list('fresh'));
+    await tick();
+    await p.advance(5000);
+    assert.equal(p.calls.length, 4);
+});
+
+for (const focus of ['removed', 'other dialog']) test(`nested services return focus safely: ${focus}`, async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(list('first'));
+    await tick();
+    await p.advance(5000);
+    const rowButton = p.find('取消生成');
+    rowButton.focus();
+    const button = p.find('运行时服务');
+    button.click();
+    p.calls[1].answer(list('replacement'));
+    await tick();
+    let other;
+    if (focus === 'other dialog') {
+        other = p.document.createElement('dialog');
+        p.document.body.append(other);
+        other.showModal();
+    }
+    services.close();
+    assert.equal(p.document.activeElement, other ?? button);
+    assert.equal(rowButton.isConnected, false);
+    if (!other) assert.deepEqual(button.focusCalls.at(-1), { preventScroll: true });
+});
+
+for (const bus of [undefined, pageBus.api]) for (const coveredFailure of [false, true]) {
+    test(`nested services retain retry deadlines and budgets (${bus ? 'bus' : 'direct'}, failure covered: ${coveredFailure})`, async t => {
+        const p = page();
+        const headers = () => ({});
+        const services = servicesPanel(t, p);
+        if (bus) exposeTasks(t, p, headers);
+        t.after(p.initTaskPanel(headers, bus));
+        p.entry.click();
+        await tick();
+        p.calls[0].answer(list('stale'));
+        await tick();
+        const cancel = p.find('取消生成');
+        await p.advance(5000);
+        if (coveredFailure) openServices(p);
+        p.calls[1].resolve(new TaskResponse('', { status: 429, headers: { 'Retry-After': '13' } }));
+        await tick();
+        if (!coveredFailure) openServices(p);
+        const latest = () => p.diagnostics.recentRuntimeErrors()[0];
+        assert.deepEqual([latest().action, latest().retries, latest().pauses], ['paused', 0, 1]);
+        assert.ok(p.find('A / stale'));
+        assert.equal(cancel.disabled, true);
+        cancel.onclick();
+        assert.equal(p.calls.length, 2);
+        assert.equal(p.timers.size, 0);
+        await p.advance(4000);
+        services.close();
+        services.dispatchEvent(new Event('close'));
+        assert.equal(latest().action, 'scheduled');
+        assert.equal(p.calls.length, 2);
+        await p.advance(8999);
+        assert.equal(p.calls.length, 2);
+        await p.advance(1);
+        assert.equal(p.calls.length, 3);
+        assert.deepEqual([latest().action, latest().retries], ['executed', 1]);
+        openServices(p);
+        assert.equal(p.calls[2].signal.aborted, false);
+        p.calls[2].reject(new TypeError('offline'));
+        await tick();
+        assert.deepEqual([latest().action, latest().retries], ['paused', 1]);
+        // An overdue retry is still the same authorized read, not a fresh budget.
+        await p.advance(30000);
+        assert.equal(p.calls.length, 3);
+        p.hide(true);
+        services.close();
+        p.hide(false);
+        p.hide(false);
+        await p.advance(0);
+        assert.equal(p.calls.length, 4);
+        assert.deepEqual([latest().action, latest().retries], ['executed', 2]);
+        p.calls[3].answer(list('recovered'));
+        await tick();
+        assert.equal(latest().action, 'recovered');
+        cancel.onclick();
+        assert.equal(p.calls.length, 4);
+        assert.ok(p.calls.every(call => call.body.action === 'list'));
+    });
+}
+
+for (const closeBeforeRelease of [false, true]) test(`nested services let a scheduler-queued retry settle once (close before release: ${closeBeforeRelease})`, async t => {
+    const p = scheduledPage(t);
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(p.getRequestHeaders, pageBus.api));
+    p.entry.click();
+    await tick();
+    p.calls[0].answer(list('old'));
+    await tick();
+    await p.advance(5000);
+    p.calls[1].resolve(new TaskResponse('', { status: 503 }));
+    await tick();
+    const latest = () => p.diagnostics.recentRuntimeErrors()[0];
+    assert.deepEqual([latest().action, latest().retries], ['scheduled', 0]);
+    const unblock = p.block();
+    t.after(unblock);
+    await p.advance(10000);
+    assert.equal(p.scheduler.size(), 2);
+    assert.equal(p.calls.length, 2, 'the due retry is waiting for capacity, not yet a transport attempt');
+    openServices(p);
+    assert.equal(services.open, true);
+    assert.ok(p.find('A / old'));
+    if (closeBeforeRelease) {
+        services.close();
+        services.dispatchEvent(new Event('close'));
+    }
+    await unblock();
+    await tick();
+    assert.equal(p.calls.length, 3, 'coverage must not revoke the queued retry');
+    assert.equal(p.calls[2].signal.aborted, false);
+    assert.deepEqual([latest().action, latest().retries, latest().pauses], ['executed', 1, 0]);
+    p.calls[2].answer(list('recovered'));
+    await tick();
+    assert.deepEqual([latest().action, latest().retries], ['recovered', 1]);
+    assert.ok(p.find('A / recovered'));
+    assert.equal(p.scheduler.size(), 0);
+    if (!closeBeforeRelease) {
+        await p.advance(60000);
+        assert.equal(p.calls.length, 3);
+        assert.equal(p.timers.size, 0);
+        services.close();
+        services.dispatchEvent(new Event('close'));
+        await tick();
+        assert.equal(p.calls.length, 4, 'closing starts only one ordinary refresh, not a retry replay');
+        p.calls[3].answer(list('fresh'));
+        await tick();
+    }
+    const count = p.calls.length;
+    services.dispatchEvent(new Event('close'));
+    await p.advance(4999);
+    assert.equal(p.calls.length, count);
+    await p.advance(1);
+    assert.equal(p.calls.length, count + 1);
+    assert.deepEqual([latest().action, latest().retries], ['recovered', 1]);
+    p.calls.at(-1).answer(list('fresh'));
+    await tick();
+    assert.ok(p.calls.every(call => call.body.action === 'list'));
+});
+
+for (const terminal of ['exhausted', 400, 409, 401, 403]) test(`nested services cannot revive terminal polling: ${terminal}`, async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(list('old'));
+    await tick();
+    await p.advance(5000);
+    if (terminal === 'exhausted') {
+        for (const delay of [10000, 20000, 40000]) {
+            p.calls.at(-1).reject(new TypeError('offline'));
+            await tick();
+            await p.advance(delay);
+        }
+        p.calls.at(-1).reject(new TypeError('offline'));
+    } else p.calls.at(-1).resolve(new TaskResponse('', { status: terminal }));
+    await tick();
+    const count = p.calls.length;
+    openServices(p);
+    services.close();
+    openServices(p);
+    p.hide(true);
+    services.close();
+    p.hide(false);
+    await p.advance(120000);
+    assert.equal(p.calls.length, count);
+    assert.equal(p.timers.size, 0);
+    assert.equal(p.diagnostics.recentRuntimeErrors()[0].action, 'stopped');
+    openServices(p);
+    p.find('刷新').click();
+    assert.equal(p.calls.length, count + 1, 'explicit refresh remains authoritative');
+    p.calls.at(-1).answer(list('manual'));
+    await tick();
+    await p.advance(6000);
+    assert.equal(p.calls.length, count + 1);
+    services.close();
+    assert.equal(p.calls.length, count + 2);
+});
+
+for (const change of ['dispose', 'scope', 'owner', 'hidden']) for (const result of ['success', 'failure']) {
+    test(`nested services ignore late ${result} after ${change} and detach on disposal`, async t => {
+        const p = page();
+        const services = servicesPanel(t, p);
+        let owner = 'one';
+        const dispose = p.initTaskPanel(() => ({}), undefined, { scope: () => owner });
+        t.after(dispose);
+        p.entry.click();
+        p.calls[0].answer(list('old'));
+        await tick();
+        await p.advance(5000);
+        openServices(p);
+        if (change === 'dispose') dispose();
+        if (change === 'scope') p.diagnostics.invalidateRuntimeScope();
+        if (change === 'owner') { owner = 'two'; services.close(); }
+        if (change === 'hidden') p.hide(true);
+        assert.equal(p.calls[1].signal.aborted, true);
+        if (result === 'success') p.calls[1].answer(list('obsolete'));
+        else p.calls[1].resolve(new TaskResponse('', { status: 503 }));
+        await tick();
+        assert.ok(!p.find('A / obsolete'));
+        assert.deepEqual(p.diagnostics.recentRuntimeErrors(), []);
+        if (change === 'hidden') {
+            p.hide(false);
+            await p.advance(60000);
+            assert.equal(p.calls.length, 2);
+            dispose();
+        }
+        assert.equal(getEventListeners(services, 'close').length, 1);
+        services.close();
+        await p.advance(60000);
+        assert.equal(p.calls.length, 2);
+        assert.equal(p.timers.size, 0);
+    });
+}
+
+for (const action of ['刷新', '下一页']) test(`nested services preserve explicit ${action} without replaying a retry`, async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(list('old'));
+    await tick();
+    await p.advance(5000);
+    p.calls[1].reject(new TypeError('offline'));
+    await tick();
+    openServices(p);
+    p.find(action).click();
+    assert.equal(p.calls.length, 3);
+    assert.equal(p.calls[2].body.page, Number(action === '下一页'));
+    assert.equal(p.diagnostics.recentRuntimeErrors()[0].action, 'stopped');
+    services.close();
+    assert.equal(p.calls.length, 3);
+    p.calls[2].answer(list('manual'));
+    await tick();
+    await p.advance(5000);
+    assert.equal(p.calls.length, 4);
+    assert.ok(p.calls.every(call => call.body.action === 'list'));
+});
+
+for (const result of ['acknowledged', 'lost', 'denied']) test(`nested services do not abort or replay an explicit mutation: ${result}`, async t => {
+    const p = page();
+    const services = servicesPanel(t, p);
+    t.after(p.initTaskPanel(() => ({})));
+    p.entry.click();
+    p.calls[0].answer(list('old'));
+    await tick();
+    p.find('取消生成').click();
+    openServices(p);
+    assert.equal(p.calls[1].signal.aborted, false);
+    if (result === 'acknowledged') p.calls[1].answer({ state: 'cancelled' });
+    if (result === 'lost') p.calls[1].reject(new TypeError('offline'));
+    if (result === 'denied') p.calls[1].resolve(new TaskResponse('', { status: 403 }));
+    await tick();
+    if (result !== 'denied') {
+        assert.equal(p.calls.length, 3, 'the explicit action retains its follow-up read');
+        p.calls[2].answer(list('confirmed'));
+        await tick();
+    }
+    await p.advance(60000);
+    assert.equal(p.calls.length, result === 'denied' ? 2 : 3);
+    services.close();
+    services.dispatchEvent(new Event('close'));
+    assert.deepEqual(p.calls.map(call => call.body.action), result === 'denied' ? ['list', 'cancel'] : ['list', 'cancel', 'list', 'list']);
 });
 
 // Use the same page-local pipeline for the pending writer and the replacement panel.

@@ -215,9 +215,8 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     stale.setAttribute('data-i18n', stale.textContent);
     stale.hidden = true;
     controls.append(element('h3', '任务管理'));
-    if (document.getElementById('runtime_services_open')) {
-        controls.append(button('运行时服务', () => document.getElementById('runtime_services_open')?.click()));
-    }
+    const services = button('运行时服务', openServices);
+    if (document.getElementById('runtime_services_open')) controls.append(services);
     controls.append(reload, button('关闭', () => dialog.close()));
     const tools = element('div', '', 'rt-tools');
     const overview = element('span', '', 'rt-summary');
@@ -299,6 +298,7 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     dialog.showModal();
 
     let controller, plan, rows, page = 0, more = false, message = '';
+    let coveredBy, returnFocus;
     function clearView() {
         rows = undefined;
         stale.hidden = true;
@@ -347,21 +347,61 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
     function schedule() {
         const pending = plan;
         const scheduled = pending.schedule(clock, () => {
-            if (pending === plan && current()) void refresh(pending);
+            if (pending === plan && !coveredBy && current()) void refresh(pending);
         });
         if (!scheduled) {
             pending.stop();
             plan = undefined;
         }
-        display((scheduled ?? pending.item).text);
+        // A read finishing under the nested dialog must establish its original
+        // retry deadline before pausing; closing cannot grant a fresh budget.
+        const paused = scheduled && coveredBy ? pending.pause() : undefined;
+        display((paused ?? scheduled ?? pending.item).text);
+    }
+    function detachServices() {
+        coveredBy?.removeEventListener('close', servicesClosed);
+        coveredBy = undefined;
+    }
+    function servicesClosed() {
+        if (!coveredBy || coveredBy.open) return; // Ignore a queued close after reopening.
+        detachServices();
+        resume();
+    }
+    function openServices() {
+        const opener = document.getElementById('runtime_services_open');
+        const nested = document.getElementById('runtime_services');
+        if (!current() || !opener?.isConnected || !nested?.isConnected || nested.open) return;
+        const focused = document.activeElement;
+        opener.click();
+        if (!nested.isConnected || !nested.open || !current() || coveredBy === nested) return;
+        detachServices();
+        coveredBy = nested;
+        returnFocus = dialog.contains(focused) ? focused : services;
+        nested.addEventListener('close', servicesClosed);
+        // Coverage is not a visibility/scope invalidation: keep confirmed rows
+        // and let existing reads or explicit actions settle without replaying them.
+        // The controller also owns due retries waiting for scheduler capacity.
+        clock.cancel();
+        const paused = controller ? undefined : plan?.pause();
+        if (paused) display(paused.text);
+    }
+    function resume() {
+        if (!current() || coveredBy) return;
+        if (returnFocus) {
+            const activeDialog = document.activeElement?.closest('dialog[open]');
+            if (!activeDialog || activeDialog === dialog) {
+                const target = dialog.contains(returnFocus) && !returnFocus.disabled ? returnFocus : services;
+                target.focus({ preventScroll: true });
+            }
+            returnFocus = undefined;
+        }
+        if (controller) return;
+        if (plan) schedule();
+        else if (!polling.stopped) void refresh();
+        else manualOnly();
     }
     const clock = subscribeBackgroundPolling({
-        resume() {
-            if (!current()) return;
-            if (plan) schedule();
-            else if (!polling.stopped) void refresh();
-            else manualOnly();
-        },
+        resume,
         pause() {
             if (controller) stop();
             else plan?.pause();
@@ -541,7 +581,7 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
             polling.stopped = false;
             plan = undefined;
             response.confirm?.();
-            if (active()) clock.schedule(refresh, 5000);
+            if (active() && !coveredBy) clock.schedule(refresh, 5000);
         } catch (error) {
             if (!active()) return;
             polling.stopped = true;
@@ -573,6 +613,8 @@ function showTasks(getRequestHeaders, bus, history, listeners, checkOwner, polli
         }
     }
     dialog.addEventListener('close', () => {
+        detachServices();
+        returnFocus = undefined;
         stop();
         polling.invalidate = undefined;
         clock.dispose();
