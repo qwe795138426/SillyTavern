@@ -146,6 +146,13 @@
     opacity: 1;
 }
 
+/* Match the stock ID specificity so later user styles still win. Keep PWA padding intact. */
+@media (max-width: 1000px) and (pointer: coarse) {
+    :where(body:not(.waifuMode, .movingUI)) #sheld:where(.composer-viewport-active) {
+        max-height: var(--composer-viewport-height);
+    }
+}
+
 #send_form {
     border-color: var(--st-ui-line);
     box-shadow: inset 0 1px var(--st-ui-wash);

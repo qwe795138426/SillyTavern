@@ -299,6 +299,7 @@ import { addChatBackupsBrowser } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
 import { createChatDelta, serializeChatRows } from './scripts/util/chat-delta.js';
+import { initComposerViewport } from './scripts/util/composer-viewport.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 
 // API OBJECT FOR EXTERNAL WIRING
@@ -950,6 +951,7 @@ async function firstLoadInit() {
     await eventSource.emit(event_types.APP_INITIALIZED);
     await initLoaderHandle.hide();
     await fixViewport();
+    initComposerViewport();
     // Establish the new scope before the background watcher captures it.
     eventSource.on(event_types.CHAT_CHANGED, () => invalidateRuntimeScope());
     initBackgroundGeneration();
