@@ -622,8 +622,9 @@ export async function recoverAnimaStatus(task, { onFailure } = {}) {
             report: stage => rpc('progress', stage).catch(() => {}),
             prepareStatus(data) {
                 if (prepared || !current()) throw Error('Status target changed');
+                const message = owner.status(data);
                 prepared = true;
-                return { message: owner.status(data), canSave: () => eligible() && sameTarget() && version === getChatVersion() && owner.matches() };
+                return { message, canSave: () => eligible() && sameTarget() && version === getChatVersion() && owner.matches() };
             },
         }, result.data);
         if (ok !== true || !current()) {

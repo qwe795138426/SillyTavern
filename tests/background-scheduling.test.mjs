@@ -188,6 +188,35 @@ test('a failed relinquishment does not retry or replace the original recovery to
     assert.equal(c.timers.size, 0);
 });
 
+test('failed status preparation relinquishes the unused recovery lease without writing', async () => {
+    const c = recovery();
+    const last = c.chat.at(-1);
+    // Capture the mismatch as the owned snapshot so the real status builder rejects it.
+    last.swipes[last.swipe_id] += ' mismatched candidate';
+    const before = structuredClone(c.chat);
+    let retained;
+    const { result } = c.start(async (effect, data) => {
+        retained = effect;
+        assert.equal(effect.begin, undefined);
+        assert.equal(effect.dispatchTicket, undefined);
+        await effect.check();
+        assert.ok(effect.current());
+        effect.prepareStatus(data);
+        c.stats.writes++;
+        return true;
+    });
+    await assert.rejects(result, /Changed candidate/);
+    assert.equal(retained.current(), false);
+    assert.throws(() => retained.prepareStatus(c.receipt.data), /Status target changed/);
+    await c.advance(5000);
+    assert.equal(c.stats.writes, 0);
+    assert.deepEqual(c.chat, before);
+    assert.deepEqual(c.actions(), ['recover', 'check', 'unknown']);
+    assert.deepEqual(c.calls[2], { ...c.calls[0], action: 'unknown', token: 'recovery' });
+    assert.deepEqual(c.mock.headers[2], c.mock.headers[0]);
+    assert.equal(c.timers.size, 0);
+});
+
 for (const change of ['account', 'load', 'version', 'reply', 'target', 'credentials', 'invalid token', 'stale token', 'rotated token', 'pending save']) {
     test(`recovery stops without a write or settlement after ${change}`, async () => {
         const c = recovery();
@@ -225,16 +254,22 @@ test('recovery never falls back to unknown after a possible write or lost comple
             if (req.action === 'done') throw Error('lost ACK');
             return answer(req);
         };
-        const { result } = c.start(async effect => {
+        const { result } = c.start(async (effect, data) => {
             if (stage === 'done') return true;
-            const patch = effect.prepareStatus({});
+            await effect.check();
+            const patch = effect.prepareStatus(data);
             effect.last.mes = effect.last.swipes[0] = patch.message;
-            effect.last.variables = [{ anima_data: {} }];
+            effect.last.variables = [{ anima_data: data }];
             assert.ok(patch.canSave());
+            assert.throws(() => effect.prepareStatus(data), /Status target changed/);
+            c.stats.writes++;
             throw Error('lost ACK');
         });
         await assert.rejects(result, /lost ACK/);
-        assert.deepEqual(c.actions(), stage === 'save' ? ['recover'] : ['recover', 'done']);
+        await c.advance(5000);
+        assert.equal(c.stats.writes, stage === 'save' ? 1 : 0);
+        assert.deepEqual(c.actions(), stage === 'save' ? ['recover', 'check'] : ['recover', 'done']);
+        assert.equal(c.timers.size, 0);
     }
 });
 
