@@ -51,6 +51,30 @@ jobs:
             exit 1
           fi
           cd tests
+          node --input-type=module <<'JS'
+          import { chromium } from '@playwright/test';
+          import { readFile } from 'node:fs/promises';
+          const browser = await chromium.launch();
+          try {
+            const page = await browser.newPage();
+            await page.goto('http://127.0.0.1:8011/');
+            const welcome = page.getByRole('heading', { name: 'Welcome to SillyTavern!' });
+            if (await welcome.waitFor({ state: 'visible', timeout: 15000 }).then(() => true, () => false)) {
+              const dialog = page.getByRole('dialog');
+              await dialog.getByRole('textbox').fill('CI Test');
+              await dialog.getByText('Save', { exact: true }).click();
+            }
+            await page.waitForFunction(() => window.SillyTavern?.getContext().eventSource.autoFireLastArgs.has('app_ready'), { timeout: 30000 });
+            let saved = false;
+            for (let i = 0; i < 40; i++) {
+              const state = await readFile('../test-results/data/default-user/settings.json', 'utf8').then(JSON.parse).catch(() => null);
+              if (state?.firstRun === false) { saved = true; break; }
+              await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            if (!saved) throw Error('Disposable test user did not save completed onboarding');
+            console.log('Disposable test user onboarding complete');
+          } finally { await browser.close(); }
+          JS
           if ! ST_BASE_URL=http://127.0.0.1:8011 npx playwright test KeyboardPan --workers=1 --reporter=line --timeout=60000; then
             cat ../test-results/server.log
             find test-results -name error-context.md -exec cat {} +
